@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>redoxi_inference_rdk</name>
+  <version>0.0.0</version>
+  <description>Static S100 HBM inference backend for Redoxi.</description>
+  <maintainer email="igamenovoer@example.com">igamenovoer</maintainer>
+  <license>TODO: License declaration</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>redoxi_inference</depend>
+  <depend>pluginlib</depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>
