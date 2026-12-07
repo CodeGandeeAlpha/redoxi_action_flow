@@ -1,6 +1,7 @@
 #include <redoxi_dnn_models/_pch.hpp>
 #include <pluginlib/class_loader.hpp>
 
+#include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8PoseModel.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <redoxi_common_cpp/image_proc/utils.hpp>
@@ -83,6 +84,8 @@ void PoseModelPostprocessor::postprocess(
     if (!m_config) {
         throw std::runtime_error("PoseModelPostprocessor config is not set");
     }
+
+    RDX_PERF_SCOPE("det_postprocess_nms");
 
     // get dimensions
     int64_t num_values = model_output_shape[0];

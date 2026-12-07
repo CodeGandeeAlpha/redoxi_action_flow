@@ -125,9 +125,13 @@ void VideoSourceFromUrl::set_video_url(const std::string &video_url)
 int VideoSourceFromUrl::_on_before_request_enqueue(DeliveryRequest_t &request, DeliveryPolicy_t &enqueue_policy)
 {
     (void)enqueue_policy;
+#ifndef RDX_DISABLE_DEBUG
     auto fm = request.get_source_data().get_primary_frame().to_frame_mediator();
     RDX_INFO_DEV(this, __func__, false, "sending request with image encoding={}, in metadata={}",
                  fm.get_encoding(), fm.get_metadata().encoding);
+#else
+    (void)request;
+#endif
     return 0;
 }
 

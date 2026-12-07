@@ -1,3 +1,4 @@
+#include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8RawPoseModel.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8ModelBaseImpl.hpp>
 #include <algorithm>
@@ -167,18 +168,22 @@ det_types::SingleImageOutput::List Yolo8RawPoseModel::get_output_detections(
         throw std::invalid_argument("Raw pose outputs require a request belonging to the open backend");
     }
     const auto input_hw = image_geometry(m_model_input_info);
-    const auto ports = ordered_heads(input_hw, m_model->get_output_port_infos());
-    std::array<RawPoseHeadView, 9> heads{};
-    for (size_t i = 0; i < heads.size(); ++i) {
-        const auto data = model_inout_data->get_output_port_data(ports[i]->get_name());
-        if (!data || data->get_dtype_str() != "float32" || data->get_shape() != ports[i]->get_shape()) {
-            throw std::invalid_argument("Raw pose output tensor is unavailable or incompatible");
+    std::vector<float> decoded;
+    {
+        RDX_PERF_SCOPE("det_postprocess_decode");
+        const auto ports = ordered_heads(input_hw, m_model->get_output_port_infos());
+        std::array<RawPoseHeadView, 9> heads{};
+        for (size_t i = 0; i < heads.size(); ++i) {
+            const auto data = model_inout_data->get_output_port_data(ports[i]->get_name());
+            if (!data || data->get_dtype_str() != "float32" || data->get_shape() != ports[i]->get_shape()) {
+                throw std::invalid_argument("Raw pose output tensor is unavailable or incompatible");
+            }
+            data->get_tensor_data(&heads[i].data);
+            const auto shape = data->get_shape();
+            std::copy(shape.begin(), shape.end(), heads[i].shape.begin());
         }
-        data->get_tensor_data(&heads[i].data);
-        const auto shape = data->get_shape();
-        std::copy(shape.begin(), shape.end(), heads[i].shape.begin());
+        decoded = decode_pose_heads(heads, input_hw);
     }
-    const auto decoded = decode_pose_heads(heads, input_hw);
     const auto any_data = model_inout_data->get_any_data(Impl::PreprocessInfoKey);
     if (!any_data) throw std::invalid_argument("Raw pose preprocess information is missing");
     const auto preprocess_info = std::any_cast<ImagePreprocessInfo::List>(*any_data);

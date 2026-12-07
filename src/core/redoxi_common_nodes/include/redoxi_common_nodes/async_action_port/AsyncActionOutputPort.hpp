@@ -1,11 +1,16 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <string>
+#include <string_view>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 
+#include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_cpp/async_processor/SingleBufferExecNode.hpp>
 #include <redoxi_common_cpp/ros_utils/SyncActionSender.hpp>
 
@@ -145,8 +150,24 @@ class AsyncActionOutputPort : public IStartStopProtocol
     virtual bool push_request(const DeliveryRequest_t &request,
                               const DeliveryPolicy_t &enqueue_policy)
     {
+#ifndef RDX_DISABLE_DEBUG
         auto msg_uuid = request.get_source_data().get_uuid();
         auto msg_uuid_str = UUIDTrait::to_string(msg_uuid);
+#endif
+#ifdef RDX_ENABLE_PERF_PROFILE
+        const auto &_rdx_cur_ctx = ::redoxi_works::perf::PerfProfiler::current_context();
+        const char *_rdx_peer = _perf_resolve_peer(_rdx_cur_ctx.peer);
+        const int64_t _rdx_src_fn = ::redoxi_works::perf_detail::extract_source_data_frame_num(request.get_source_data());
+        const int64_t _rdx_frame_num = _rdx_src_fn >= 0 ? _rdx_src_fn : _rdx_cur_ctx.frame_num;
+        ::redoxi_works::perf::PerfContextScope _rdx_push_ctx_scope(
+            _rdx_peer,
+            ::redoxi_works::perf::to_uuid_array(request.get_source_data().get_uuid()),
+            ::redoxi_works::perf::to_uuid_array(request.get_source_task_metadata().source_task_id),
+            _rdx_frame_num,
+            _rdx_cur_ctx.goal_uuid);
+        RDX_PERF_SCOPE_NAMED(_rdx_perf_push, "out_push_request", static_cast<int64_t>(0));
+        int64_t _rdx_enqueue_attempts = 0;
+#endif
 
         auto max_attempts = enqueue_policy.get_retry_policy().get_number_of_retry(true).value() + 1;
         auto interval_between_attempts = enqueue_policy.get_retry_policy().get_wait_time_between_retry(true).value();
@@ -168,6 +189,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
                              msg_uuid_str, attempt);
                 std::this_thread::sleep_for(interval_between_attempts);
             }
+#ifdef RDX_ENABLE_PERF_PROFILE
+            _rdx_enqueue_attempts = static_cast<int64_t>(attempt + 1);
+#endif
             if (!_is_shutting_down()) {
                 RDX_INFO_DEV(m_node_logger, __func__, false,
                              "[msg_uuid={}] succeeded after {} enqueue attempts",
@@ -182,6 +206,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
         } else if (drop_frame_strategy == DropStrategy::DropAsNeeded) {
             // Try up to max attempts if dropping is allowed
             for (int attempt = 0; attempt < max_attempts && !_is_shutting_down(); ++attempt) {
+#ifdef RDX_ENABLE_PERF_PROFILE
+                _rdx_enqueue_attempts = static_cast<int64_t>(attempt + 1);
+#endif
                 RDX_INFO_DEV(m_node_logger, __func__, false,
                              "[msg_uuid={}] enqueue attempt {}/{}",
                              msg_uuid_str, attempt + 1, max_attempts);
@@ -200,11 +227,17 @@ class AsyncActionOutputPort : public IStartStopProtocol
             RDX_INFO_DEV(m_node_logger, __func__, false,
                          "[msg_uuid={}] drop strategy is DontCare, just try once",
                          msg_uuid_str);
+#ifdef RDX_ENABLE_PERF_PROFILE
+            _rdx_enqueue_attempts = 1;
+#endif
             success = try_push_request(request);
         } else {
             RDX_RAISE_ERROR("[{}] invalid drop strategy, got {}", __func__, int(drop_frame_strategy));
         }
 
+#ifdef RDX_ENABLE_PERF_PROFILE
+        RDX_PERF_SCOPE_SET_EXTRA(_rdx_perf_push, _rdx_enqueue_attempts);
+#endif
         return success;
     }
 
@@ -586,6 +619,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
                                                             int64_t ith_attempt,
                                                             int64_t max_attempts)
     {
+#ifndef RDX_DISABLE_DEBUG
         if (source_data != nullptr) {
             auto msg_uuid = source_data->get_uuid();
             RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID,
@@ -631,6 +665,13 @@ class AsyncActionOutputPort : public IStartStopProtocol
         }
 
         RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Leaving publish failed to send to downstream debug message ...");
+#else
+        (void)source_data;
+        (void)target_data;
+        (void)ds;
+        (void)ith_attempt;
+        (void)max_attempts;
+#endif
         return 0;
     }
 
@@ -649,6 +690,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
                                                      int64_t ith_attempt,
                                                      int64_t max_attempts)
     {
+#ifndef RDX_DISABLE_DEBUG
         if (!get_publish_to_debug_topic()) {
             return 0;
         }
@@ -672,6 +714,13 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 pub->publish(target_pub_msg, s);
             }
         }
+#else
+        (void)source_data;
+        (void)target_data;
+        (void)ds;
+        (void)ith_attempt;
+        (void)max_attempts;
+#endif
         return 0;
     }
 
@@ -690,6 +739,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
                                                   int64_t ith_attempt,
                                                   int64_t max_attempts)
     {
+#ifndef RDX_DISABLE_DEBUG
         if (!get_publish_to_debug_topic()) {
             return 0;
         }
@@ -712,6 +762,13 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 pub->publish(target_pub_msg, s);
             }
         }
+#else
+        (void)source_data;
+        (void)target_data;
+        (void)ds;
+        (void)ith_attempt;
+        (void)max_attempts;
+#endif
         return 0;
     }
 
@@ -752,6 +809,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
     virtual int _publish_visualization_message(const SourceData_t *source_data,
                                                const TargetData_t *target_data)
     {
+#ifndef RDX_DISABLE_DEBUG
         if (source_data != nullptr) {
             auto pub = m_vis_pub_source_data;
             if (pub != nullptr) {
@@ -768,12 +826,17 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 pub->publish(target_pub_msg);
             }
         }
+#else
+        (void)source_data;
+        (void)target_data;
+#endif
         return 0;
     }
 
     virtual int _publish_probe_message(const SourceData_t *source_data,
                                        const TargetData_t *target_data)
     {
+#ifndef RDX_DISABLE_DEBUG
         if (source_data != nullptr) {
             auto pub = m_probe_pub_source_data;
             if (pub != nullptr) {
@@ -790,11 +853,16 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 pub->publish(target_pub_msg);
             }
         }
+#else
+        (void)source_data;
+        (void)target_data;
+#endif
         return 0;
     }
 
     virtual int _create_target_data(TargetData_t &target_data, const DeliveryRequest_t &request)
     {
+        RDX_PERF_SCOPE("out_to_target_data");
         request.to_target_data(target_data);
         return 0;
     }
@@ -804,6 +872,16 @@ class AsyncActionOutputPort : public IStartStopProtocol
         const DeliveryTask_t &task_input,
         DeliveryTask_t &task_output)
     {
+#ifdef RDX_ENABLE_PERF_PROFILE
+        const auto &_rdx_req = task_input.get_request();
+        const char *_rdx_peer = _perf_resolve_peer(nullptr);
+        RDX_PERF_CTX_SCOPE(
+            _rdx_peer,
+            ::redoxi_works::perf::to_uuid_array(_rdx_req.get_source_data().get_uuid()),
+            ::redoxi_works::perf::to_uuid_array(_rdx_req.get_source_task_metadata().source_task_id),
+            ::redoxi_works::perf_detail::extract_source_data_frame_num(_rdx_req.get_source_data()));
+        RDX_PERF_SCOPE("out_tbb_work");
+#endif
         // nothing to do, just copy data
         task_output = task_input;
 
@@ -819,6 +897,16 @@ class AsyncActionOutputPort : public IStartStopProtocol
     //! @note request's precondition is checked before delivery happens, downstream precondition is ignored
     virtual DeliveryResult_t _do_task_delivery_main(const DeliveryTask_t &task)
     {
+#ifdef RDX_ENABLE_PERF_PROFILE
+        const auto &_rdx_req = task.get_request();
+        const char *_rdx_peer = _perf_resolve_peer(nullptr);
+        RDX_PERF_CTX_SCOPE(
+            _rdx_peer,
+            ::redoxi_works::perf::to_uuid_array(_rdx_req.get_source_data().get_uuid()),
+            ::redoxi_works::perf::to_uuid_array(_rdx_req.get_source_task_metadata().source_task_id),
+            ::redoxi_works::perf_detail::extract_source_data_frame_num(_rdx_req.get_source_data()));
+        RDX_PERF_SCOPE_NAMED(_rdx_deliver_main_scope, "out_deliver_main");
+#endif
         RDX_LOG_DEBUG(m_node_logger, __func__, "[msg_uuid={}] received delivery task",
                       boost::uuids::to_string(task.get_request().get_source_data().get_uuid()));
 
@@ -892,6 +980,12 @@ class AsyncActionOutputPort : public IStartStopProtocol
         // create target delivery data
         TargetData_t target_data;
         _create_target_data(target_data, task.get_request());
+#ifdef RDX_ENABLE_PERF_PROFILE
+        const int64_t _rdx_target_fn = ::redoxi_works::perf_detail::extract_goal_frame_num(target_data.get_goal());
+        if (_rdx_target_fn >= 0) {
+            RDX_PERF_SCOPE_SET_FRAME(_rdx_deliver_main_scope, _rdx_target_fn);
+        }
+#endif
 
         // do whatever preprocessing you need
         if (m_cb_on_deliver_task_begin) {
@@ -998,7 +1092,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
         auto max_attempts = retry_policy.get_number_of_retry(true).value() + 1; // +1 for the first attempt
         auto timeout_each_attempt = retry_policy.get_wait_time_retry_response(true).value();
         auto interval_between_attempts = retry_policy.get_wait_time_between_retry(true).value();
+#ifndef RDX_DISABLE_DEBUG
         auto msg_uuid = target_data.get_source_data_uuid();
+#endif
 
         // deliver until max attempts reached, or until success when no drop is required
         RDX_INFO_DEV(m_node_logger, __func__,
@@ -1008,7 +1104,11 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
         // in case of timeout, we will wait again until we get a definite response
         SendTimeoutCallback_t timeout_callback =
+#ifndef RDX_DISABLE_DEBUG
             [this, msg_uuid, &ds](const typename SyncActionSender_t::Goal_t &goal,
+#else
+            [this](const typename SyncActionSender_t::Goal_t &goal,
+#endif
                                   typename SyncActionSender_t::ActionClient_t &client,
                                   TimeUnit_t time_waited,
                                   typename SyncActionSender_t::GoalHandleFuture_t &goal_handle_future) {
@@ -1166,6 +1266,15 @@ class AsyncActionOutputPort : public IStartStopProtocol
                       boost::uuids::to_string(target_data.get_source_data_uuid()),
                       ds.get_downstream_spec().get_name());
 
+#ifdef RDX_ENABLE_PERF_PROFILE
+        const auto &_rdx_ds_name = ds.get_downstream_spec().get_name();
+        RDX_PERF_CTX_SCOPE(
+            _rdx_ds_name.c_str(),
+            ::redoxi_works::perf::to_uuid_array(target_data.get_source_data_uuid()),
+            ::redoxi_works::perf::to_uuid_array(target_data.get_source_task_metadata().source_task_id),
+            ::redoxi_works::perf_detail::extract_goal_frame_num(goal));
+#endif
+
         //! Use SyncActionSender to send the goal and wait for the response
         SyncActionSender_t sender;
         // auto logging_callbacks = sender.template get_logging_callbacks<ActionDataTrait_t>(goal);
@@ -1288,6 +1397,33 @@ class AsyncActionOutputPort : public IStartStopProtocol
         m_cb_on_deliver_to_downstream_finish = cb;
     }
 
+    /**
+     * @brief Set the profiler role label for this port (e.g. "callee" or "output").
+     * @param role Port role label used as peer tag when profiling.
+     */
+    void set_perf_port_role(const std::string &role)
+    {
+#ifdef RDX_ENABLE_PERF_PROFILE
+        m_perf_port_role = role;
+#else
+        (void)role;
+#endif
+    }
+
+    /**
+     * @brief Get the profiler role label for this port.
+     * @return Port role label, or "-" if unset.
+     */
+    const std::string &get_perf_port_role() const
+    {
+#ifdef RDX_ENABLE_PERF_PROFILE
+        return m_perf_port_role;
+#else
+        static const std::string empty_role = "-";
+        return empty_role;
+#endif
+    }
+
   private:
     //! used tbb to process the delivery tasks
     std::shared_ptr<DeliveryTaskNode_t> m_delivery_task_node;
@@ -1297,6 +1433,24 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
     // check if all downstreams are ready (action servers started)
     std::atomic<bool> m_checked_downstreams_online{false};
+
+#ifdef RDX_ENABLE_PERF_PROFILE
+    std::string m_perf_port_role{"-"};
+
+    const char *_perf_resolve_peer(const char *ctx_peer) const noexcept
+    {
+        if (!m_perf_port_role.empty() && m_perf_port_role != "-") {
+            return m_perf_port_role.c_str();
+        }
+        if (ctx_peer && ctx_peer[0] != '\0' && std::string_view(ctx_peer) != "-") {
+            return ctx_peer;
+        }
+        if (m_downstreams.size() == 1) {
+            return m_downstreams[0].get_downstream_spec().get_name().c_str();
+        }
+        return "-";
+    }
+#endif
 
     auto _get_node_logger() const
     {

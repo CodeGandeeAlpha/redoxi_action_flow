@@ -1,7 +1,12 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <json_struct/json_struct.h>
+#include <map>
+#include <mutex>
 #include <typeinfo>
+#include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_nodes/visibility_control.h>
 #include <redoxi_common_nodes/base_nodes/OpenCloseNode.hpp>
 #include <redoxi_common_nodes/port_handlers/PullProcessSendHandler.hpp>
@@ -178,6 +183,9 @@ class CallActionDriverBase : public OpenCloseNode
                                         std::shared_ptr<const typename InputTypes::SourceData_t> source_data,
                                         typename InputRequestHandler_t::ResourceToken_t &resource_token)
     {
+#ifdef RDX_ENABLE_PERF_PROFILE
+        const int64_t _rdx_req_start_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+#endif
         // pass along task metadata and signal code
         auto task_metadata = InputTypes::ActionDataTrait_t::get_source_task_metadata(*source_data->get_goal());
         auto signal_code = InputTypes::ActionDataTrait_t::get_control_signal_code(*source_data->get_goal());
@@ -210,6 +218,13 @@ class CallActionDriverBase : public OpenCloseNode
             RDX_INFO_DEV(this, __func__, false, "Error in user-defined processing of input request, ret={}", ret_user);
             return ret_user;
         }
+
+#ifdef RDX_ENABLE_PERF_PROFILE
+        {
+            std::lock_guard<std::mutex> _lk(m_perf_callee_start_mutex);
+            m_perf_callee_start_ns[out_callee_request->get_source_data().get_uuid()] = _rdx_req_start_ns;
+        }
+#endif
 
         return 0;
     }
@@ -252,6 +267,11 @@ class CallActionDriverBase : public OpenCloseNode
 
         return 0;
     }
+
+#ifdef RDX_ENABLE_PERF_PROFILE
+    std::mutex m_perf_callee_start_mutex;
+    std::map<boost::uuids::uuid, int64_t> m_perf_callee_start_ns;
+#endif
 };
 
 template <AsyncActionInputPortConcept InputPortType,
@@ -401,6 +421,7 @@ int CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
         RDX_INFO_DEV(this, __func__, false, "{}", "Creating callee request output port");
         m_callee_port = std::make_shared<typename CalleeTypes::RequestOutputPort_t>(this);
         m_callee_port->init(config->callee_request_port_config);
+        m_callee_port->set_perf_port_role("callee");
     } else {
         RDX_INFO_DEV(this, __func__, false, "{}", "No callee request port config, skipping callee request port creation");
     }
@@ -410,6 +431,7 @@ int CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
         RDX_INFO_DEV(this, __func__, false, "{}", "Creating output port");
         m_output_port = std::make_shared<typename OutputTypes::OutputPort_t>(this);
         m_output_port->init(config->output_port_config);
+        m_output_port->set_perf_port_role("output");
     } else {
         RDX_INFO_DEV(this, __func__, false, "{}", "No output port config, skipping output port creation");
     }
@@ -495,13 +517,38 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
         const typename CalleeTypes::RequestOutputPort_t::Downstream_t &downstream)
 {
     (void)delivery_request;
+#ifndef RDX_DISABLE_DEBUG
     auto msg_uuid = target_data.get_source_data_uuid();
     auto msg_uuid_str = boost::uuids::to_string(msg_uuid);
+#endif
+
+#ifdef RDX_ENABLE_PERF_PROFILE
+    const auto _rdx_ds_name = downstream.get_downstream_spec().get_name();
+    const auto _rdx_msg_uuid = ::redoxi_works::perf::to_uuid_array(target_data.get_source_data_uuid());
+    const auto _rdx_task_id = ::redoxi_works::perf::to_uuid_array(target_data.get_source_task_metadata().source_task_id);
+    const int64_t _rdx_frame_num = ::redoxi_works::perf_detail::extract_goal_frame_num(target_data.get_goal());
+    const auto _rdx_goal_uuid = send_result.goal_handle
+                                    ? ::redoxi_works::perf::to_uuid_array(to_boost_uuid(send_result.goal_handle->get_goal_id()))
+                                    : std::array<uint8_t, 16>{};
+    RDX_PERF_CTX_SCOPE(_rdx_ds_name.c_str(), _rdx_msg_uuid, _rdx_task_id, _rdx_frame_num, _rdx_goal_uuid);
+    int64_t _rdx_roundtrip_start_ns = 0;
+    {
+        std::lock_guard<std::mutex> _lk(m_perf_callee_start_mutex);
+        auto _it = m_perf_callee_start_ns.find(target_data.get_source_data_uuid());
+        if (_it != m_perf_callee_start_ns.end()) {
+            _rdx_roundtrip_start_ns = _it->second;
+            m_perf_callee_start_ns.erase(_it);
+        }
+    }
+#endif
 
     if (send_result.goal_handle) {
         auto goal_handle = send_result.goal_handle;
         if (goal_handle) {
-            auto result = downstream.get_action_client()->async_get_result(goal_handle).get();
+            auto result = [&]() {
+                RDX_PERF_SCOPE("callee_get_result");
+                return downstream.get_action_client()->async_get_result(goal_handle).get();
+            }();
 
             if (result.code == rclcpp_action::ResultCode::SUCCEEDED) {
                 RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Got request result, sending to output port", msg_uuid_str);
@@ -520,6 +567,7 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
                 if (m_output_port) {
                     auto ret = _internal_process_callee_result(&response_request, &policy, result.result, delivery_request, downstream);
                     if (ret == 0) {
+                        RDX_PERF_CTX_SCOPE("output");
                         auto sent = m_output_port->push_request(response_request, policy);
                         if (sent) {
                             RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Sent output request to output port", msg_uuid_str);
@@ -537,6 +585,16 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
             RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Failed to get goal handle for request", msg_uuid_str);
         }
     }
+
+#ifdef RDX_ENABLE_PERF_PROFILE
+    if (_rdx_roundtrip_start_ns > 0) {
+        const int64_t _rdx_now_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+        const int64_t _rdx_dur_ns = _rdx_now_ns >= _rdx_roundtrip_start_ns ? (_rdx_now_ns - _rdx_roundtrip_start_ns) : 0;
+        ::redoxi_works::perf::PerfProfiler::record_event_with_meta(
+            "callee_roundtrip_total", _rdx_ds_name.c_str(), _rdx_roundtrip_start_ns, _rdx_dur_ns,
+            _rdx_msg_uuid, _rdx_task_id, _rdx_frame_num, _rdx_goal_uuid, 0);
+    }
+#endif
 }
 
 template <AsyncActionInputPortConcept InputPortType,

@@ -1,3 +1,5 @@
+#include <redoxi_basic_cpp/perf/perf_profiler.hpp>
+#include <redoxi_common_nodes/visibility_control.h>
 #include <redoxi_shared_memory/SharedMemoryClient.hpp>
 #include <redoxi_shared_memory/SharedMemoryFactory.hpp>
 #include <redoxi_common_cpp/image_proc/FrameMediator.hpp>
@@ -9,6 +11,13 @@
 #include <redoxi_video_reader/base/VideoReaderBaseTypes.hpp>
 #include <redoxi_video_reader/base/VideoReaderBase.hpp>
 #define PRINT_THREAD_ID_IN_LOG (true)
+
+#ifdef RDX_ENABLE_PERF_PROFILE
+namespace redoxi_works::common_nodes::perf_detail
+{
+REDOXI_COMMON_NODES_PUBLIC void mark_step_active() noexcept;
+} // namespace redoxi_works::common_nodes::perf_detail
+#endif
 
 namespace redoxi_works::video_readers
 {
@@ -119,9 +128,11 @@ int RedoxiVideoReaderBase::_update_init_config(std::shared_ptr<RootInitConfig_t>
     auto init_config = std::dynamic_pointer_cast<InitConfig_t>(config);
 
     // parse the config into a string and print it
+#ifndef RDX_DISABLE_DEBUG
     RDX_INFO_DEV(this, __func__, PRINT_THREAD_ID_IN_LOG, "{}", "parse init config into a string");
     auto config_str = JS::serializeStruct(*init_config);
     RDX_INFO_DEV(this, __func__, PRINT_THREAD_ID_IN_LOG, "init config: {}", config_str);
+#endif
 
     // create impl
     m_impl = _create_impl();
@@ -133,6 +144,7 @@ int RedoxiVideoReaderBase::_update_init_config(std::shared_ptr<RootInitConfig_t>
     }
     m_primary_output_port = primary_output_port;
 
+#ifndef RDX_DISABLE_DEBUG
     //! Initialize debug publishers
     if (init_config->create_debug_pub) {
         RDX_INFO_DEV(this, __func__, PRINT_THREAD_ID_IN_LOG,
@@ -143,6 +155,7 @@ int RedoxiVideoReaderBase::_update_init_config(std::shared_ptr<RootInitConfig_t>
         m_pub_task_enqueue.init(this, init_config->debug_pub_task_enqueue_name, debug_qos);
         m_pub_task_drop.init(this, init_config->debug_pub_task_drop_name, debug_qos);
     }
+#endif
 
     return 0;
 }
@@ -171,8 +184,10 @@ int RedoxiVideoReaderBase::_update_runtime_config(std::shared_ptr<RootRuntimeCon
     auto runtime_config = std::dynamic_pointer_cast<RuntimeConfig_t>(config);
 
     //! parse the config into a string and print it
+#ifndef RDX_DISABLE_DEBUG
     auto config_str = JS::serializeStruct(*runtime_config);
     RDX_INFO_DEV(this, __func__, PRINT_THREAD_ID_IN_LOG, "runtime config: {}", config_str);
+#endif
 
     //! set callback on request enqueued to resize image if needed
     auto output_image_size = runtime_config->output_image_size;
@@ -185,6 +200,7 @@ int RedoxiVideoReaderBase::_update_runtime_config(std::shared_ptr<RootRuntimeCon
             return;
         }
 
+        RDX_PERF_SCOPE("video_resize_in_tbb");
         auto fm = request.get_source_data().get_primary_frame().to_frame_mediator();
         auto image = fm.to_cv_image_shared();
 
@@ -300,7 +316,13 @@ void RedoxiVideoReaderBase::_step()
 
         // time to get a new frame
         SourceData_t source_data;
+#ifdef RDX_ENABLE_PERF_PROFILE
+        const int64_t _rdx_read_start_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+#endif
         auto ret_read_frame = _read_frame(source_data, m_last_read_frame_number);
+#ifdef RDX_ENABLE_PERF_PROFILE
+        const int64_t _rdx_read_end_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+#endif
         switch (ret_read_frame) {
             case ReadFrameResult::OK: // good, pass it to downstream
                 break;
@@ -315,6 +337,10 @@ void RedoxiVideoReaderBase::_step()
                 return;
         }
 
+#ifdef RDX_ENABLE_PERF_PROFILE
+        ::redoxi_works::common_nodes::perf_detail::mark_step_active();
+#endif
+
         std::optional<ControlSignalCode> control_signal_code = std::nullopt;
         if (ret_read_frame == ReadFrameResult::END_OF_VIDEO) {
             // end of video, flush the pipeline
@@ -324,8 +350,20 @@ void RedoxiVideoReaderBase::_step()
         // create delivery request
         auto delivery_request = _create_delivery_request(source_data, control_signal_code);
 
+#ifdef RDX_ENABLE_PERF_PROFILE
+        RDX_PERF_CTX_SCOPE(
+            ::redoxi_works::perf::to_uuid_array(source_data.get_uuid()),
+            ::redoxi_works::perf::to_uuid_array(delivery_request.get_source_task_metadata().source_task_id),
+            source_data.get_primary_frame().get_metadata().frame_num);
+        RDX_PERF_EVENT_EXPLICIT("video_read_frame",
+                                _rdx_read_start_ns,
+                                _rdx_read_end_ns >= _rdx_read_start_ns ? (_rdx_read_end_ns - _rdx_read_start_ns) : 0);
+#endif
+
+#ifndef RDX_DISABLE_DEBUG
         // this is used for logging
         auto msg_uuid = source_data.get_uuid();
+#endif
 
         // get qos, controls how to retry and drop frames
         auto qos = runtime_config->frame_enqueue_policy;
@@ -351,6 +389,7 @@ void RedoxiVideoReaderBase::_step()
         // push request to output port
         bool success = false;
         if (!user_reject) {
+#ifndef RDX_DISABLE_DEBUG
             auto fm = source_data.get_primary_frame().to_frame_mediator();
             auto frame_number = fm.get_frame_number();
             auto source_frame_index = fm.get_source_frame_index();
@@ -363,9 +402,12 @@ void RedoxiVideoReaderBase::_step()
                          control_signal_code_to_string(delivery_request.get_control_signal_code()),
                          precondition_to_string(qos.get_precondition()),
                          drop_strategy_to_string(qos.get_drop_strategy()));
+#endif
+            RDX_PERF_SCOPE("video_push_request");
             success = m_primary_output_port->push_request(delivery_request, qos);
         }
 
+#ifndef RDX_DISABLE_DEBUG
         if (success) {
             RDX_INFO_DEV(this, __func__, PRINT_THREAD_ID_IN_LOG,
                          "[msg_uuid={}] success to push request",
@@ -375,10 +417,16 @@ void RedoxiVideoReaderBase::_step()
                          "[msg_uuid={}] failed to push request",
                          boost::uuids::to_string(msg_uuid));
         }
+#else
+        (void)success;
+#endif
 
         // FIXME: debug only
         // wait for all requests to be processed, not necessary
-        m_primary_output_port->wait_for_all_requests();
+        {
+            RDX_PERF_SCOPE("video_wait_for_all_requests");
+            m_primary_output_port->wait_for_all_requests();
+        }
 
         if (ret_read_frame == ReadFrameResult::END_OF_VIDEO) {
             // end of video, stop it

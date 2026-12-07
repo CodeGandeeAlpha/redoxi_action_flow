@@ -1,5 +1,8 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
+#include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_nodes/redoxi_common_nodes.hpp>
 #include <redoxi_common_nodes/async_action_port/AsyncActionInputPort.hpp>
 // #include <redoxi_common_nodes/image_ports/AsyncImageInputPort.hpp>
@@ -88,18 +91,36 @@ class PullProcessReplyHandler
         RDX_INFO_DEV(nullptr, __func__, true, "[msg_uuid={}] Got input data", UUIDTrait::to_string(InputActionDataTrait_t::get_uuid(*input_data->get_goal())));
 
         // get goal handle
+#ifdef RDX_ENABLE_PERF_PROFILE
+        const auto *_rdx_goal_ptr = input_data->get_goal();
+        const auto _rdx_msg_uuid = _rdx_goal_ptr ? ::redoxi_works::perf::to_uuid_array(InputActionDataTrait_t::get_uuid(*_rdx_goal_ptr))
+                                                 : std::array<uint8_t, 16>{};
+        const auto _rdx_task_id = _rdx_goal_ptr ? ::redoxi_works::perf::to_uuid_array(InputActionDataTrait_t::get_source_task_metadata(*_rdx_goal_ptr).source_task_id)
+                                                : std::array<uint8_t, 16>{};
+        const int64_t _rdx_frame_num = _rdx_goal_ptr ? ::redoxi_works::perf_detail::extract_goal_frame_num(*_rdx_goal_ptr) : -1;
+        const auto _rdx_goal_uuid = ::redoxi_works::perf::to_uuid_array(to_boost_uuid(input_data->get_goal_uuid()));
+        RDX_PERF_CTX_SCOPE(_rdx_msg_uuid, _rdx_task_id, _rdx_frame_num, _rdx_goal_uuid);
+        std::shared_ptr<InputGoalHandle_t> goal_handle;
+        {
+            RDX_PERF_SCOPE("in_goal_handle_wait");
+            goal_handle = input_data->get_goal_handle_future().get();
+        }
+#else
         auto goal_handle = input_data->get_goal_handle_future().get();
+#endif
         if (!goal_handle) {
             RDX_INFO_DEV(nullptr, __func__, true, "{}", "Goal handle not found");
             // goal handle is not found, which means the goal is not accepted, should not happen
             return ProcessResult::Error;
         }
-        auto source_signal_code = InputActionDataTrait_t::get_control_signal_code(*input_data->get_goal());
         auto msg_uuid = InputActionDataTrait_t::get_uuid(*input_data->get_goal());
+#ifndef RDX_DISABLE_DEBUG
+        auto source_signal_code = InputActionDataTrait_t::get_control_signal_code(*input_data->get_goal());
         auto msg_uuid_str = UUIDTrait::to_string(msg_uuid);
         auto task_uuid = InputActionDataTrait_t::get_source_task_metadata(*input_data->get_goal()).source_task_id;
         RDX_INFO_DEV(nullptr, __func__, true, "[msg_uuid={}][task={}] Got goal handle, signal code={}",
                      msg_uuid_str, UUIDTrait::to_string(task_uuid), control_signal_code_to_string(source_signal_code));
+#endif
 
         // get resource token
         ResourceToken_t resource_token;
@@ -127,7 +148,11 @@ class PullProcessReplyHandler
         RDX_INFO_DEV(nullptr, __func__, true, "[msg_uuid={}] Got resource token", msg_uuid_str);
 
 
+#ifndef RDX_DISABLE_DEBUG
         auto release_token = [this, msg_uuid_str](ResourceToken_t &token) {
+#else
+        auto release_token = [this](ResourceToken_t &token) {
+#endif
             bool do_release = true;
             if (on_release_resource_token) {
                 do_release = on_release_resource_token(token) == 0;
@@ -157,9 +182,14 @@ class PullProcessReplyHandler
                     try {
                         // FIXME: this might throw an exception if the goal on the client side is terminated
                         // saying: Asked to publish result for goal that does not exist
+                        RDX_PERF_SCOPE("in_goal_reply");
                         goal_handle->abort(action_result);
                     } catch (const std::exception &e) {
+#ifndef RDX_DISABLE_DEBUG
                         RDX_LOG_ERROR(nullptr, __func__, true, "[msg_uuid={}] Failed to abort goal: {}", msg_uuid_str, e.what());
+#else
+                        RDX_LOG_ERROR(nullptr, __func__, true, "[msg_uuid={}] Failed to abort goal: {}", UUIDTrait::to_string(msg_uuid), e.what());
+#endif
                         return ProcessResult::Error;
                     }
                 }
@@ -182,10 +212,15 @@ class PullProcessReplyHandler
             try {
                 // FIXME: this might throw an exception if the goal on the client side is terminated
                 // saying: Asked to publish result for goal that does not exist
+                RDX_PERF_SCOPE("in_goal_reply");
                 goal_handle->succeed(action_result);
             } catch (const std::exception &e) {
                 // FIXME: the goal is ignored, not terminated, will it have memory leak?
+#ifndef RDX_DISABLE_DEBUG
                 RDX_LOG_ERROR(nullptr, __func__, true, "[msg_uuid={}] Failed to mark goal as success: {}", msg_uuid_str, e.what());
+#else
+                RDX_LOG_ERROR(nullptr, __func__, true, "[msg_uuid={}] Failed to mark goal as success: {}", UUIDTrait::to_string(msg_uuid), e.what());
+#endif
                 return ProcessResult::Error;
             }
         }

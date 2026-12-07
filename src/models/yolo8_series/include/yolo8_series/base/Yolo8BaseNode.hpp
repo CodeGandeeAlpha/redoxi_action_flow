@@ -8,7 +8,11 @@
 #include <std_msgs/msg/string.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 
+#include <any>
+#include <array>
+#include <cstdint>
 #include <yolo8_series/base/Yolo8BaseTypes.hpp>
+#include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <redoxi_public_msgs/msg/detection.hpp>
 #include <redoxi_dnn_models/message_conversion.hpp>
@@ -340,10 +344,22 @@ int Yolo8BaseNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &
                                    std::shared_ptr<const typename ByImageRequest::InputSourceData_t> source_data,
                                    typename ProcessHandler_t::ResourceToken_t &resource) {
             (void)output_enqueue_policy;
+#ifdef RDX_ENABLE_PERF_PROFILE
+            const auto &_rdx_in_goal = *source_data->get_goal();
+            RDX_PERF_CTX_SCOPE(
+                ::redoxi_works::perf::to_uuid_array(InputDataTrait_t::get_uuid(_rdx_in_goal)),
+                ::redoxi_works::perf::to_uuid_array(InputDataTrait_t::get_source_task_metadata(_rdx_in_goal).source_task_id),
+                _rdx_in_goal.frame_bundle.primary_frame.metadata.frame_num,
+                ::redoxi_works::perf::to_uuid_array(to_boost_uuid(source_data->get_goal_uuid())));
+#endif
             // extract image
             cv::Mat input_image;
             image_utils::FrameMediator fm(&source_data->get_goal()->frame_bundle.primary_frame);
-            auto ret_extract_image = fm.to_cv_image_copy(input_image);
+            int ret_extract_image = 0;
+            {
+                RDX_PERF_SCOPE("det_extract_image");
+                ret_extract_image = fm.to_cv_image_copy(input_image);
+            }
             // auto ret_extract_image = _extract_image(&input_image, source_data->get_goal()->frame);
 
             // do inference
@@ -374,6 +390,7 @@ int Yolo8BaseNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &
             //     *output_enqueue_policy = qos;
             // }
 
+#ifndef RDX_DISABLE_DEBUG
             // publish visualization
             if (m_impl->pub_visualization && enable_visualization && ret_extract_image == 0) {
                 cv::Mat vis_canvas = input_image.clone();
@@ -394,6 +411,10 @@ int Yolo8BaseNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &
                                        source_data->get_goal()->frame_bundle.primary_frame.metadata.frame_num);
                 m_impl->pub_detection_done->publish(msg);
             }
+#else
+            (void)enable_visualization;
+            (void)enable_performance_probe;
+#endif
 
             // fill the action result, nothing to do
             (void)action_result;
@@ -434,15 +455,29 @@ int Yolo8BaseNode<TModel>::_create_detection_request_handler(const RuntimeConfig
                                                                std::shared_ptr<typename Impl::PullProcessReplyHandler_t::InputSourceData_t> source_data,
                                                                typename Impl::PullProcessReplyHandler_t::ResourceToken_t &resource_token) {
             auto msg_uuid = ActionDataTrait_t::get_uuid(*source_data->get_goal());
+#ifndef RDX_DISABLE_DEBUG
             std::string msg_uuid_str = UUIDTrait::to_string(msg_uuid);
             RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Got detection request", msg_uuid_str);
+#endif
+#ifdef RDX_ENABLE_PERF_PROFILE
+            const auto &_rdx_in_goal = *source_data->get_goal();
+            RDX_PERF_CTX_SCOPE(
+                ::redoxi_works::perf::to_uuid_array(msg_uuid),
+                ::redoxi_works::perf::to_uuid_array(ActionDataTrait_t::get_source_task_metadata(_rdx_in_goal).source_task_id),
+                _rdx_in_goal.frame_bundle.primary_frame.metadata.frame_num,
+                ::redoxi_works::perf::to_uuid_array(to_boost_uuid(source_data->get_goal_uuid())));
+#endif
 
             // Extract image from input data
             cv::Mat input_image;
 
             RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Extracting image from input data", msg_uuid_str);
             image_utils::FrameMediator fm(&source_data->get_goal()->frame_bundle.primary_frame);
-            auto ret_extract_image = fm.to_cv_image_copy(input_image);
+            int ret_extract_image = 0;
+            {
+                RDX_PERF_SCOPE("det_extract_image");
+                ret_extract_image = fm.to_cv_image_copy(input_image);
+            }
             if (ret_extract_image != 0) {
                 RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Failed to extract image from input data, error code: {}",
                              msg_uuid_str, ret_extract_image);
@@ -456,15 +491,16 @@ int Yolo8BaseNode<TModel>::_create_detection_request_handler(const RuntimeConfig
 
             // Perform inference
             DetectionResult_t det_result;
-            auto ret_inference = _do_inference(&det_result, input_image, resource_token);
+            auto ret_inference = _do_inference(&det_result, input_image, resource_token, msg_uuid);
             if (ret_inference != 0) {
                 RDX_RAISE_ERROR("[f={}] [msg_uid={}] Failed to do inference, error code: {}",
-                                __func__, msg_uuid_str, ret_inference);
+                                __func__, UUIDTrait::to_string(msg_uuid), ret_inference);
             }
 
             // Convert detections to ROS message
             _process_detection_result(output_action_result, det_result, *source_data, input_image);
 
+#ifndef RDX_DISABLE_DEBUG
             // publish visualization
             if (m_impl->pub_visualization && enable_visualization) {
                 cv::Mat vis_canvas = input_image.clone();
@@ -485,6 +521,10 @@ int Yolo8BaseNode<TModel>::_create_detection_request_handler(const RuntimeConfig
                                        source_data->get_goal()->frame_bundle.primary_frame.metadata.frame_num);
                 m_impl->pub_detection_done->publish(msg);
             }
+#else
+            (void)enable_visualization;
+            (void)enable_performance_probe;
+#endif
 
             // Mark the goal as succeeded
             return 0;
@@ -543,10 +583,14 @@ int Yolo8BaseNode<TModel>::_do_inference(DetectionResult_t *output_result,
     auto inout_data = resource.inout_data;
     auto config = std::dynamic_pointer_cast<RuntimeConfig_t>(m_runtime_config);
 
+#ifndef RDX_DISABLE_DEBUG
     std::string msg_uuid_str;
     if (msg_uuid) {
         msg_uuid_str = UUIDTrait::to_string(*msg_uuid);
     }
+#else
+    (void)msg_uuid;
+#endif
 
     // inference
     RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Doing inference", msg_uuid_str);
@@ -559,6 +603,22 @@ int Yolo8BaseNode<TModel>::_do_inference(DetectionResult_t *output_result,
     // }
     model->set_input_images(inout_data, {input_image}, RequiredImageEncoding);
     model->do_inference(inout_data);
+#ifdef RDX_ENABLE_PERF_PROFILE
+    if (inout_data) {
+        auto perf_any = inout_data->get_any_data("_rdx_perf_breakdown");
+        if (perf_any) {
+            if (const auto *breakdown = std::any_cast<std::array<int64_t, 3>>(perf_any.get())) {
+                const int64_t now_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+                const int64_t unpack_start = now_ns - (*breakdown)[2];
+                const int64_t bpu_start = unpack_start - (*breakdown)[1];
+                const int64_t pack_start = bpu_start - (*breakdown)[0];
+                RDX_PERF_EVENT_EXPLICIT("det_rdk_pack_input", pack_start, (*breakdown)[0]);
+                RDX_PERF_EVENT_EXPLICIT("det_rdk_bpu_wait", bpu_start, (*breakdown)[1]);
+                RDX_PERF_EVENT_EXPLICIT("det_rdk_unpack_output", unpack_start, (*breakdown)[2]);
+            }
+        }
+    }
+#endif
 
     // get result
     RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Getting inference result", msg_uuid_str);
@@ -642,6 +702,7 @@ int Yolo8BaseNode<TModel>::_update_init_config(std::shared_ptr<BaseInitConfig_t>
         }
     }
 
+#ifndef RDX_DISABLE_DEBUG
     // create visualization publisher
     if (!config->publish_visualization_topic.empty()) {
         RDX_INFO_DEV(this, __func__, false, "Initializing visualization publisher, topic={}", config->publish_visualization_topic);
@@ -658,6 +719,7 @@ int Yolo8BaseNode<TModel>::_update_init_config(std::shared_ptr<BaseInitConfig_t>
             DefaultParams::get_probe_publisher_qos());
         RDX_INFO_DEV(this, __func__, false, "{}", "Detection done publisher initialized");
     }
+#endif
 
     return 0;
 }
@@ -666,10 +728,15 @@ template <YoloModelConcept TModel>
 void Yolo8BaseNode<TModel>::_draw_visualization(cv::Mat &canvas,
                                                 const DetectionResult_t &detections)
 {
+#ifndef RDX_DISABLE_DEBUG
     using namespace redoxi_works::dnn_models::visualizations;
     DrawDetectionsOptions options;
     options.colorization_mode = DrawDetectionsOptions::ColorizationMode::ClassId;
     draw_detections(&canvas, detections, options);
+#else
+    (void)canvas;
+    (void)detections;
+#endif
 }
 
 template <YoloModelConcept TModel>

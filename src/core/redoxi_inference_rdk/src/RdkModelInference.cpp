@@ -1,6 +1,9 @@
 #include <redoxi_inference_rdk/RdkModelInference.hpp>
 #include <hobot/dnn/hb_dnn.h>
 #include <pluginlib/class_list_macros.hpp>
+#include <any>
+#include <array>
+#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -268,6 +271,9 @@ InferenceInOutData::Ptr RdkModelInference::create_inference_inout_data()
     data.outputs.allocate(data.state->output_properties);
     for (const auto &info : data.state->inputs) data.input_data.emplace(info->get_name(), std::make_shared<RdkPortData>(info));
     for (const auto &info : data.state->outputs) data.output_data.emplace(info->get_name(), std::make_shared<RdkPortData>(info));
+#ifdef RDX_ENABLE_PERF_PROFILE
+    request->set_any_data("_rdx_perf_breakdown", std::make_shared<std::any>(std::array<int64_t, 3>{0, 0, 0}));
+#endif
     return request;
 }
 
@@ -279,11 +285,17 @@ int RdkModelInference::do_inference(InferenceInOutData::Ptr request)
         throw std::invalid_argument("RDK request belongs to another model or a closed generation");
     auto &io = *data->m_impl;
     for (const auto &entry : io.output_data) entry.second->invalidate();
+#ifdef RDX_ENABLE_PERF_PROFILE
+    const auto _rdx_t0 = std::chrono::steady_clock::now();
+#endif
     for (const auto &info : io.state->inputs) {
         auto &tensor = io.inputs.tensors[info->native_descriptor().index];
         io.input_data.at(info->get_name())->copy_to_native(tensor.sysMem.virAddr, tensor.properties.alignedByteSize);
         check(hbUCPMemFlush(&tensor.sysMem, HB_SYS_MEM_CACHE_CLEAN), "clean input cache");
     }
+#ifdef RDX_ENABLE_PERF_PROFILE
+    const auto _rdx_t1 = std::chrono::steady_clock::now();
+#endif
     Task task;
     check(hbDNNInferV2(&task.handle, io.outputs.tensors.data(), io.inputs.tensors.data(), io.state->model), "create task");
     hbUCPSchedParam scheduling;
@@ -296,6 +308,9 @@ int RdkModelInference::do_inference(InferenceInOutData::Ptr request)
     // Release before reading outputs, but retain RAII ownership if release reports failure.
     check(hbUCPReleaseTask(task.handle), "release task");
     task.handle = nullptr;
+#ifdef RDX_ENABLE_PERF_PROFILE
+    const auto _rdx_t2 = std::chrono::steady_clock::now();
+#endif
     try {
         for (const auto &info : io.state->outputs) {
             auto &tensor = io.outputs.tensors[info->native_descriptor().index];
@@ -306,6 +321,19 @@ int RdkModelInference::do_inference(InferenceInOutData::Ptr request)
         for (const auto &entry : io.output_data) entry.second->invalidate();
         throw;
     }
+#ifdef RDX_ENABLE_PERF_PROFILE
+    const auto _rdx_t3 = std::chrono::steady_clock::now();
+    auto perf_any = data->get_any_data("_rdx_perf_breakdown");
+    if (!perf_any) {
+        perf_any = std::make_shared<std::any>(std::array<int64_t, 3>{0, 0, 0});
+        data->set_any_data("_rdx_perf_breakdown", perf_any);
+    }
+    if (auto *arr = std::any_cast<std::array<int64_t, 3>>(perf_any.get())) {
+        (*arr)[0] = std::chrono::duration_cast<std::chrono::nanoseconds>(_rdx_t1 - _rdx_t0).count();
+        (*arr)[1] = std::chrono::duration_cast<std::chrono::nanoseconds>(_rdx_t2 - _rdx_t1).count();
+        (*arr)[2] = std::chrono::duration_cast<std::chrono::nanoseconds>(_rdx_t3 - _rdx_t2).count();
+    }
+#endif
     return 0;
 }
 } // namespace redoxi_works::inference::rdk

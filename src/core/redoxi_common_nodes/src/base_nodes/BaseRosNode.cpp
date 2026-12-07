@@ -2,11 +2,27 @@
 
 #include <chrono>
 #include <thread>
+#include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_nodes/base_nodes/BaseRosNode.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 
 namespace redoxi_works::common_nodes
 {
+
+#ifdef RDX_ENABLE_PERF_PROFILE
+namespace perf_detail
+{
+namespace
+{
+thread_local bool g_step_active = false;
+} // namespace
+
+REDOXI_COMMON_NODES_PUBLIC void mark_step_active() noexcept
+{
+    g_step_active = true;
+}
+} // namespace perf_detail
+#endif
 
 BaseRosNode::BaseRosNode(const std::string &node_name, const rclcpp::NodeOptions &options)
     : BaseRosNode(node_name, "", options)
@@ -29,6 +45,8 @@ BaseRosNode::BaseRosNode(const std::string &node_name, const std::string &ros_na
     // get json parameters
     auto node = this;
     m_json_parameters = RDX_GET_JSON_PARAM_FROM_LIFECYCLE_NODE(node);
+
+    RDX_PERF_SET_NODE(this->get_name());
 }
 std::shared_future<void> BaseRosNode::_async_stop_step_thread()
 {
@@ -107,8 +125,21 @@ void BaseRosNode::_internal_start_step_thread()
         while (rclcpp::ok() && m_step_running) {
             // sleep no more than interval, taking into account the time taken by _step()
             auto start = std::chrono::steady_clock::now();
+#ifdef RDX_ENABLE_PERF_PROFILE
+            perf_detail::g_step_active = false;
+#endif
             _step();
-            auto elapsed = std::chrono::steady_clock::now() - start;
+            auto end = std::chrono::steady_clock::now();
+            auto elapsed = end - start;
+#ifdef RDX_ENABLE_PERF_PROFILE
+            const int64_t start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count();
+            const int64_t dur_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+            if (perf_detail::g_step_active) {
+                ::redoxi_works::perf::PerfProfiler::record_event_explicit("node_step_active", start_ns, dur_ns);
+            } else {
+                RDX_PERF_IDLE_STEP(dur_ns);
+            }
+#endif
             if (elapsed < interval) {
                 std::this_thread::sleep_for(interval - elapsed);
             }
@@ -136,6 +167,8 @@ BaseRosNode::~BaseRosNode() noexcept
 
     // wait for all async tasks to finish
     m_async_task_group.wait();
+
+    RDX_PERF_FLUSH();
 }
 
 } // namespace redoxi_works::common_nodes

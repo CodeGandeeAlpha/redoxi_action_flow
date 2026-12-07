@@ -1,5 +1,6 @@
 #include <redoxi_dnn_models/_pch.hpp>
 
+#include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8ModelBase.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8Preprocessor.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8Postprocessor.hpp>
@@ -7,7 +8,9 @@
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 #include <filesystem>
-#define ENABLE_DEBUG_OUTPUT
+#ifndef RDX_DISABLE_DEBUG
+#    define ENABLE_DEBUG_OUTPUT
+#endif
 #ifdef ENABLE_DEBUG_OUTPUT
 #    include <xtensor/xnpy.hpp>
 #endif
@@ -193,6 +196,7 @@ int Yolo8ModelBase::set_input_images(InferenceInOutData::Ptr model_inout_data,
                                      const std::vector<cv::Mat> &images,
                                      const std::string &image_format)
 {
+    RDX_PERF_SCOPE("det_preprocess");
     // all images should be of the same size
     for (const auto &image : images) {
         if (image.empty()) {

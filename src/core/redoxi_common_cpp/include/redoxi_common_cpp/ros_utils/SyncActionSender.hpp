@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <cstdint>
 #include <optional>
 #include <future>
 
@@ -7,11 +9,76 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 
 // just for example
+#include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <redoxi_common_cpp/ros_utils/message_conversion.hpp>
 #include <redoxi_public_msgs/action/process_frame.hpp>
 #include <redoxi_public_msgs/msg/frame.hpp>
 #include <redoxi_common_cpp/common_concepts.hpp>
+
+#ifndef RDX_PERF_GOAL_HELPERS_DEFINED
+#    define RDX_PERF_GOAL_HELPERS_DEFINED
+namespace redoxi_works::perf_detail
+{
+
+/**
+ * @brief Extract frame_num from an action goal if frame_bundle or document.frame_bundle exists.
+ * @tparam GoalT Action goal message type.
+ * @param goal Action goal message.
+ * @return Frame sequence number, or -1 if unavailable.
+ */
+template <typename GoalT>
+inline int64_t extract_goal_frame_num(const GoalT &goal) noexcept
+{
+    if constexpr (requires { goal.frame_bundle.primary_frame.metadata.frame_num; }) {
+        return goal.frame_bundle.primary_frame.metadata.frame_num;
+    } else if constexpr (requires { goal.document.frame_bundle.primary_frame.metadata.frame_num; }) {
+        return goal.document.frame_bundle.primary_frame.metadata.frame_num;
+    } else {
+        return -1;
+    }
+}
+
+/**
+ * @brief Extract approximate raw image byte size from an action goal if present.
+ * @tparam GoalT Action goal message type.
+ * @param goal Action goal message.
+ * @return Raw image byte count, or 0 if unavailable.
+ */
+template <typename GoalT>
+inline int64_t extract_goal_approx_bytes(const GoalT &goal) noexcept
+{
+    if constexpr (requires { goal.frame_bundle.primary_frame.raw_image.data; }) {
+        return static_cast<int64_t>(goal.frame_bundle.primary_frame.raw_image.data.size());
+    } else if constexpr (requires { goal.document.frame_bundle.primary_frame.raw_image.data; }) {
+        return static_cast<int64_t>(goal.document.frame_bundle.primary_frame.raw_image.data.size());
+    } else {
+        return 0;
+    }
+}
+
+/**
+ * @brief Extract frame_num from an output port delivery source data object if present.
+ * @tparam SourceDataT DeliverySourceData type.
+ * @param src Delivery source data object.
+ * @return Frame sequence number, or -1 if unavailable.
+ */
+template <typename SourceDataT>
+inline int64_t extract_source_data_frame_num(const SourceDataT &src) noexcept
+{
+    if constexpr (requires { src.get_primary_frame().get_metadata().frame_num; }) {
+        return src.get_primary_frame().get_metadata().frame_num;
+    } else if constexpr (requires { src.get_frame_bundle().primary_frame.metadata.frame_num; }) {
+        return src.get_frame_bundle().primary_frame.metadata.frame_num;
+    } else if constexpr (requires { src.get_document().frame_bundle.primary_frame.metadata.frame_num; }) {
+        return src.get_document().frame_bundle.primary_frame.metadata.frame_num;
+    } else {
+        return -1;
+    }
+}
+
+} // namespace redoxi_works::perf_detail
+#endif
 
 namespace redoxi_works
 {
@@ -126,6 +193,7 @@ class SyncActionSender
     typename ActionClient_t::SendGoalOptions get_logging_callbacks(const Goal_t &goal)
     {
         static typename ActionClient_t::SendGoalOptions opt;
+#ifndef RDX_DISABLE_DEBUG
         auto msg_uuid = ActionDataTrait::get_uuid(goal);
         auto is_ping = ActionDataTrait::get_control_signal_code(goal) == ControlSignalCode::Ping;
         opt.goal_response_callback =
@@ -178,6 +246,9 @@ class SyncActionSender
                                  boost::uuids::to_string(goal_uuid));
                 }
             };
+#else
+        (void)goal;
+#endif
         return opt;
     }
 
@@ -218,8 +289,23 @@ class SyncActionSender
     {
         SendResult_t result;
 
+#ifdef RDX_ENABLE_PERF_PROFILE
+        const auto &_rdx_ctx = ::redoxi_works::perf::PerfProfiler::current_context();
+        const auto _rdx_msg_uuid = ::redoxi_works::perf::to_uuid_array(ActionDataTrait::get_uuid(goal));
+        const auto _rdx_source_task_id = ::redoxi_works::perf::to_uuid_array(
+            ActionDataTrait::get_source_task_metadata(goal).source_task_id);
+        const int64_t _rdx_frame_num = ::redoxi_works::perf_detail::extract_goal_frame_num(goal);
+        const int64_t _rdx_approx_bytes = ::redoxi_works::perf_detail::extract_goal_approx_bytes(goal);
+        const char *_rdx_peer = _rdx_ctx.peer;
+#endif
+
         if (timeout == DurationType::zero()) {
             //! No waiting, send goal without callback and return immediately
+#ifdef RDX_ENABLE_PERF_PROFILE
+            ::redoxi_works::perf::PerfProfiler::record_event_with_meta(
+                "out_send_goal_call", _rdx_peer, ::redoxi_works::perf::PerfProfiler::now_ns(), 0,
+                _rdx_msg_uuid, _rdx_source_task_id, _rdx_frame_num, {}, _rdx_approx_bytes);
+#endif
             auto goal_handle_future = client.async_send_goal(goal);
             result.goal_handle_future = goal_handle_future;
             return result;
@@ -232,6 +318,12 @@ class SyncActionSender
         }
 
         //! Downstream is ready, send the goal
+#ifdef RDX_ENABLE_PERF_PROFILE
+        const int64_t _rdx_call_ts_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+        ::redoxi_works::perf::PerfProfiler::record_event_with_meta(
+            "out_send_goal_call", _rdx_peer, _rdx_call_ts_ns, 0,
+            _rdx_msg_uuid, _rdx_source_task_id, _rdx_frame_num, {}, _rdx_approx_bytes);
+#endif
         std::shared_future<typename GoalHandle_t::SharedPtr> goal_handle_future;
         if (callbacks.has_value()) {
             goal_handle_future = client.async_send_goal(goal, *callbacks);
@@ -240,22 +332,30 @@ class SyncActionSender
         }
         result.goal_handle_future = goal_handle_future;
 
+#ifndef RDX_DISABLE_DEBUG
         // if we have a data trait, we can log the msg_uuid
         auto msg_uuid = ActionDataTrait::get_uuid(goal);
         auto is_ping = ActionDataTrait::get_control_signal_code(goal) == ControlSignalCode::Ping;
         bool has_data_trait = !std::same_as<ActionDataTrait, NoneActionDataTrait<ActionType_t>>;
         std::string msg_uuid_str = has_data_trait ? fmt::format("[msg_uuid={}]{}", boost::uuids::to_string(msg_uuid), is_ping ? "[PING] " : " ") : "";
+#endif
 
         //! Handle waiting behavior
         if (timeout >= DurationType::zero()) {
             //! try to wait for the goal response, if timeout, handle the timeout until we get a definite response
             //! or the user decides to abort
+#ifdef RDX_ENABLE_PERF_PROFILE
+            int64_t _rdx_timeout_wait_count = 0;
+#endif
             while (true && rclcpp::ok()) {
                 // wait once
                 RDX_LOG_DEBUG(nullptr, __func__, "{}start waiting for goal response for {} {}",
                               msg_uuid_str, timeout.count(), _get_time_unit_name<TimeUnit_t>());
                 auto status = goal_handle_future.wait_for(timeout);
                 if (status == std::future_status::timeout) {
+#ifdef RDX_ENABLE_PERF_PROFILE
+                    ++_rdx_timeout_wait_count;
+#endif
                     //! Timeout occurred, ask the user what to do
                     RDX_LOG_DEBUG(nullptr, __func__, "{}wait for goal response timeout", msg_uuid_str);
                     result.response_code = ActionDownstreamResponse::TIMEOUT;
@@ -285,6 +385,18 @@ class SyncActionSender
                 } else {
                     //! Goal response received within timeout
                     auto goal_handle = goal_handle_future.get();
+#ifdef RDX_ENABLE_PERF_PROFILE
+                    {
+                        const int64_t _rdx_ack_ts_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+                        const int64_t _rdx_ack_dur_ns = _rdx_ack_ts_ns >= _rdx_call_ts_ns ? (_rdx_ack_ts_ns - _rdx_call_ts_ns) : 0;
+                        const auto _rdx_goal_uuid = goal_handle
+                                                        ? ::redoxi_works::perf::to_uuid_array(to_boost_uuid(goal_handle->get_goal_id()))
+                                                        : std::array<uint8_t, 16>{};
+                        ::redoxi_works::perf::PerfProfiler::record_event_with_meta(
+                            "out_send_goal_ack", _rdx_peer, _rdx_ack_ts_ns, _rdx_ack_dur_ns,
+                            _rdx_msg_uuid, _rdx_source_task_id, _rdx_frame_num, _rdx_goal_uuid, _rdx_timeout_wait_count);
+                    }
+#endif
                     if (goal_handle) {
                         RDX_LOG_DEBUG(nullptr, __func__, "{}goal response received", msg_uuid_str);
                         result.response_code = ActionDownstreamResponse::ACCEPTED;
@@ -302,6 +414,18 @@ class SyncActionSender
             RDX_LOG_DEBUG(nullptr, __func__, "{}start indefinite waiting for goal response", msg_uuid_str);
 
             auto goal_handle = goal_handle_future.get();
+#ifdef RDX_ENABLE_PERF_PROFILE
+            {
+                const int64_t _rdx_ack_ts_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+                const int64_t _rdx_ack_dur_ns = _rdx_ack_ts_ns >= _rdx_call_ts_ns ? (_rdx_ack_ts_ns - _rdx_call_ts_ns) : 0;
+                const auto _rdx_goal_uuid = goal_handle
+                                                ? ::redoxi_works::perf::to_uuid_array(to_boost_uuid(goal_handle->get_goal_id()))
+                                                : std::array<uint8_t, 16>{};
+                ::redoxi_works::perf::PerfProfiler::record_event_with_meta(
+                    "out_send_goal_ack", _rdx_peer, _rdx_ack_ts_ns, _rdx_ack_dur_ns,
+                    _rdx_msg_uuid, _rdx_source_task_id, _rdx_frame_num, _rdx_goal_uuid, 0);
+            }
+#endif
             if (goal_handle) {
                 RDX_LOG_DEBUG(nullptr, __func__, "{}goal accepted", msg_uuid_str);
                 result.response_code = ActionDownstreamResponse::ACCEPTED;
