@@ -1,5 +1,10 @@
 #pragma once
 
+#include <algorithm>
+#include <cctype>
+#include <map>
+#include <string>
+
 #include <json_struct/json_struct.h>
 #include <redoxi_basic_cpp/types/rdx_enums.hpp>
 #include <redoxi_basic_cpp/concepts/basic_concepts.hpp>
@@ -237,6 +242,44 @@ template <>
 struct TypeHandler<redoxi_works::DropStrategy> : public TypeHandlerWithMapper<DropStrategyMapper> {
 };
 
+/**
+ * @brief String mapper for FramePayloadPolicy enum JSON serialization.
+ */
+struct FramePayloadPolicyMapper {
+    using EnumType_t = redoxi_works::FramePayloadPolicy;
+    using Mapper_t = FramePayloadPolicyMapper;
+
+    static inline void validate()
+    {
+        static_assert(EnumStringMapperConcept<FramePayloadPolicyMapper>,
+                      "FramePayloadPolicyMapper must satisfy EnumStringMapperConcept");
+    }
+
+    static inline const std::map<std::string, EnumType_t> str_to_enum = {
+        {"keep", EnumType_t::Keep},
+        {"detach", EnumType_t::Detach},
+    };
+
+    static inline const std::map<EnumType_t, std::string> enum_to_str = {
+        {EnumType_t::Keep, "keep"},
+        {EnumType_t::Detach, "detach"},
+    };
+
+    static inline const std::map<std::string, EnumType_t> &get_str_to_enum()
+    {
+        return str_to_enum;
+    }
+
+    static inline const std::map<EnumType_t, std::string> &get_enum_to_str()
+    {
+        return enum_to_str;
+    }
+};
+
+template <>
+struct TypeHandler<redoxi_works::FramePayloadPolicy> : public TypeHandlerWithMapper<FramePayloadPolicyMapper> {
+};
+
 
 } // namespace JS
 
@@ -250,5 +293,15 @@ inline const std::string &drop_strategy_to_string(DropStrategy drop_strategy)
 inline const std::string &precondition_to_string(DeliveryPrecondition precondition)
 {
     return JS::DeliveryPreconditionMapper::get_enum_to_str().at(precondition);
+}
+
+/**
+ * @brief Convert a FramePayloadPolicy enum value to its canonical lowercase string name.
+ * @param policy Frame payload policy value.
+ * @return Reference to the canonical string representation ("keep" or "detach").
+ */
+inline const std::string &frame_payload_policy_to_string(FramePayloadPolicy policy)
+{
+    return JS::FramePayloadPolicyMapper::get_enum_to_str().at(policy);
 }
 } // namespace redoxi_works

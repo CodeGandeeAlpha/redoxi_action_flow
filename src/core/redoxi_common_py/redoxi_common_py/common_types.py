@@ -10,6 +10,7 @@ __all__ = [
     "RedoxiTimeUnit",
     "DropStrategy",
     "DeliveryPrecondition",
+    "FramePayloadPolicy",
     "DefaultSettings",
     "JsonConvertible",
     "ImageSize",
@@ -66,6 +67,21 @@ class DeliveryPrecondition(str, Enum):
     AllDownstreamsReady = "all_downstreams_ready"
 
 
+class FramePayloadPolicy(str, Enum):
+    """Policy governing whether outgoing frame pixel payloads are kept or detached.
+
+    Attributes
+    ----------
+    Keep : str
+        Preserve full frame pixel payloads on the downstream edge (default).
+    Detach : str
+        Detach bulk frame pixel payloads while retaining frame metadata.
+    """
+
+    Keep = "keep"
+    Detach = "detach"
+
+
 @define(kw_only=True)
 class ImageSize(JsonConvertible):
     """cvSize in OpenCV"""
@@ -85,4 +101,5 @@ class DefaultSettings:
     number_of_retry: int = 3
     delivery_precondition: DeliveryPrecondition = DeliveryPrecondition.DontCare
     drop_strategy: DropStrategy = DropStrategy.NoDrop
+    frame_payload_policy: FramePayloadPolicy = FramePayloadPolicy.Keep
     image_encoding: str = "rgb8"

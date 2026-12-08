@@ -1,6 +1,7 @@
 #include <redoxi_common_cpp/_pch.hpp>
 
 #include "redoxi_common_cpp/image_proc/FrameMediator.hpp"
+#include <redoxi_common_cpp/image_proc/frame_payload_utils.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <redoxi_common_cpp/image_proc/utils.hpp>
 #include <redoxi_common_cpp/ros_utils/shm_utils.hpp>
@@ -62,6 +63,9 @@ FrameMediator::FrameMediator(const cv::Mat &frame)
 FrameMediator::FrameMediator(const FrameMsg_t *frame_msg)
     : m_frame_msg(frame_msg)
 {
+    if (m_frame_msg == nullptr) {
+        RDX_RAISE_ERROR("[f={}] frame_msg is nullptr", __func__);
+    }
     // metadata should be compatible with the frame message
     if (!is_compatible(*m_frame_msg, m_frame_msg->metadata)) {
         RDX_RAISE_ERROR("[f={}] frame is not compatible with metadata", __func__);
@@ -69,8 +73,22 @@ FrameMediator::FrameMediator(const FrameMsg_t *frame_msg)
     m_frame_metadata = m_frame_msg->metadata;
 }
 
+bool FrameMediator::has_image_data() const noexcept
+{
+    if (m_frame_msg != nullptr) {
+        return !m_frame_msg->raw_image.data.empty() ||
+               shm_utils::ShmTokenTraits::is_valid(m_frame_msg->shm_token);
+    }
+    return !m_frame.empty();
+}
+
 int FrameMediator::to_cv_image_copy(cv::Mat &cv_image, std::optional<std::string> encoding) const
 {
+    if (!has_image_data()) {
+        cv_image = cv::Mat();
+        return 0;
+    }
+
     std::string target_encoding = encoding.value_or(get_encoding());
     std::string source_encoding = get_encoding();
 
@@ -209,6 +227,11 @@ cv::Mat FrameMediator::to_cv_image_shared() const
 int FrameMediator::to_image_msg(sensor_msgs::msg::Image &image_msg,
                                 std::optional<std::string> encoding) const
 {
+    if (!has_image_data()) {
+        image_msg = sensor_msgs::msg::Image{};
+        return 0;
+    }
+
     //! Get source and target encodings, using source encoding as default if no target specified
     auto source_encoding = get_encoding();
     auto target_encoding = encoding.value_or(source_encoding);
@@ -229,13 +252,22 @@ int FrameMediator::to_image_msg(sensor_msgs::msg::Image &image_msg,
                 RDX_WARN_DEV(nullptr, __func__, "Failed to get cv::Mat from shared memory, ret={}", ret);
                 return ret;
             }
+            if (shm_cv_image.empty()) {
+                image_msg = sensor_msgs::msg::Image{};
+                return 0;
+            }
 
             RDX_DEBUG_DEV(nullptr, __func__,
                           "Converting shared memory image to ROS message, image size={}x{}",
                           shm_cv_image.rows, shm_cv_image.cols);
-            auto bridge_image = std::make_shared<cv_bridge::CvImage>(std_msgs::msg::Header(), source_encoding, shm_cv_image);
-            auto converted_cv_img_ptr = cv_bridge::cvtColor(bridge_image, target_encoding);
-            image_msg = *converted_cv_img_ptr->toImageMsg();
+            if (source_encoding == target_encoding) {
+                cv_bridge::CvImage bridge_image(std_msgs::msg::Header(), source_encoding, shm_cv_image);
+                bridge_image.toImageMsg(image_msg);
+            } else {
+                auto bridge_image = std::make_shared<cv_bridge::CvImage>(std_msgs::msg::Header(), source_encoding, shm_cv_image);
+                auto converted_cv_img_ptr = cv_bridge::cvtColor(bridge_image, target_encoding);
+                image_msg = *converted_cv_img_ptr->toImageMsg();
+            }
         } else {
             RDX_DEBUG_DEV(nullptr, __func__,
                           "Using existing raw image data, size={}", raw_image.data.size());
@@ -273,6 +305,16 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
                                 std::optional<std::string> encoding,
                                 std::optional<MsgStorageOptions_t> storage_options) const
 {
+    if (!has_image_data()) {
+        if (m_frame_msg != nullptr) {
+            copy_frame_without_payload(*m_frame_msg, frame_msg);
+        } else {
+            frame_msg.metadata = m_frame_metadata;
+            detach_frame_payload(frame_msg);
+        }
+        return 0;
+    }
+
     MsgStorageOptions_t _storage_options = storage_options.value_or(MsgStorageOptions_t());
 
     bool use_shm = false;
@@ -300,9 +342,21 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
         RDX_INFO_DEV(nullptr, __func__, "{}", "not using shared memory, converting image to frame message");
         // not using shared memory, just convert it normally
         auto ret = to_image_msg(frame_msg.raw_image, encoding);
+        if (ret != 0) {
+            return ret;
+        }
+        if (frame_msg.raw_image.data.empty()) {
+            if (m_frame_msg != nullptr) {
+                copy_frame_without_payload(*m_frame_msg, frame_msg);
+            } else {
+                frame_msg.metadata = m_frame_metadata;
+                detach_frame_payload(frame_msg);
+            }
+            return 0;
+        }
         frame_msg.metadata = m_frame_metadata;
         make_metadata_compatible(&frame_msg.metadata, frame_msg.raw_image);
-        return ret;
+        return 0;
     } else {
         // you want to use shm
         RDX_INFO_DEV(nullptr, __func__, "{}", "using shared memory");
@@ -336,8 +390,14 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
             RDX_INFO_DEV(nullptr, __func__, "{}", "cannot get anything, return error");
             return -1;
         } else if (output_image.empty()) {
-            // empty image, no need to write to shm
+            // empty image, no need to write to shm; preserve metadata and clear pixel payload
             RDX_INFO_DEV(nullptr, __func__, "{}", "empty image, no need to write to shm");
+            if (m_frame_msg != nullptr) {
+                copy_frame_without_payload(*m_frame_msg, frame_msg);
+            } else {
+                frame_msg.metadata = m_frame_metadata;
+                detach_frame_payload(frame_msg);
+            }
             return 0;
         } else {
             // got something to write, check if we have a client

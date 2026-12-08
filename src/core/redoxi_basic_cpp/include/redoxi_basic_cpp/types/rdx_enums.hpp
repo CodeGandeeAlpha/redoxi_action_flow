@@ -120,4 +120,12 @@ enum class DropStrategy {
     Custom_8 = 10008,
     Custom_9 = 10009,
 };
+
+/**
+ * @brief Policy governing whether outgoing frame pixel payloads are kept or detached on a downstream edge.
+ */
+enum class FramePayloadPolicy {
+    Keep = 0,   //!< Preserve full frame pixel payloads on the downstream edge (default).
+    Detach = 1, //!< Strip bulk frame pixel payloads while preserving frame metadata and headers.
+};
 } // namespace redoxi_works

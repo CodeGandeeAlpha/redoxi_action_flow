@@ -359,6 +359,14 @@ concept DownstreamSpecConcept = requires(T t)
         std::declval<T &>().set_delivery_policy(std::declval<const typename T::DeliveryPolicy_t &>())
         } -> std::same_as<void>;
 
+    //! Must have methods to get and set frame payload policy
+    {
+        std::declval<const T &>().get_frame_payload_policy()
+        } -> std::same_as<FramePayloadPolicy>;
+    {
+        std::declval<T &>().set_frame_payload_policy(std::declval<FramePayloadPolicy>())
+        } -> std::same_as<void>;
+
     //! Must have method to get debug publish flag
     {
         std::declval<const T &>().get_use_debug_publish()

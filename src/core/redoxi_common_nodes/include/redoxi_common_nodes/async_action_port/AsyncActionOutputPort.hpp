@@ -3,7 +3,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <rclcpp_action/rclcpp_action.hpp>
@@ -12,6 +14,7 @@
 
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_cpp/async_processor/SingleBufferExecNode.hpp>
+#include <redoxi_common_cpp/image_proc/frame_payload_utils.hpp>
 #include <redoxi_common_cpp/ros_utils/SyncActionSender.hpp>
 
 #include <redoxi_common_nodes/redoxi_common_nodes.hpp>
@@ -288,6 +291,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
             }
         }
 
+        // cache downstream frame payload policies
+        _refresh_downstream_payload_policies();
+
         // create data publishers
         {
             auto ret = 0;
@@ -388,6 +394,23 @@ class AsyncActionOutputPort : public IStartStopProtocol
     bool get_publish_to_debug_topic() const
     {
         return m_publish_to_debug_topic;
+    }
+
+    /**
+     * @brief Query whether upstream producers must retain outgoing frame pixel payloads.
+     * @details Returns true if any downstream uses FramePayloadPolicy::Keep, if no downstreams
+     *          are configured (conservative fallback), or if any source/target data,
+     *          visualization, or debug publisher is configured on this port. Returns false when
+     *          all downstreams specify FramePayloadPolicy::Detach and no pixel-consuming
+     *          publisher is active.
+     * @return True if outgoing pixel payloads are required, false when producers may skip pixel copies.
+     */
+    bool needs_outgoing_frame_payload() const
+    {
+        if (m_downstreams.empty() || m_has_keep_downstream) {
+            return true;
+        }
+        return _has_pixel_consuming_publisher();
     }
 
     // get the init config
@@ -649,9 +672,10 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "[msg_uuid={}] Publishing to source publisher ...",
                               boost::uuids::to_string(source_data->get_uuid()));
                 typename SourceData_t::PubVisualizationMsgType_t source_pub_msg;
-                source_data->to_publish_visualization(source_pub_msg);
-                auto s = fmt::format("[FAILED] attempt {}/{}", ith_attempt, max_attempts);
-                pub->publish(source_pub_msg, s);
+                if (source_data->to_publish_visualization(source_pub_msg) == 0) {
+                    auto s = fmt::format("[FAILED] attempt {}/{}", ith_attempt, max_attempts);
+                    pub->publish(source_pub_msg, s);
+                }
             }
         }
         if (target_data != nullptr) {
@@ -662,9 +686,10 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "[msg_uuid={}] Publishing to target publisher ...",
                               boost::uuids::to_string(target_data->get_source_data_uuid()));
                 typename TargetData_t::PubVisualizationMsgType_t target_pub_msg;
-                target_data->to_publish_visualization(target_pub_msg);
-                auto s = fmt::format("[FAILED] attempt {}/{}", ith_attempt, max_attempts);
-                pub->publish(target_pub_msg, s);
+                if (target_data->to_publish_visualization(target_pub_msg) == 0) {
+                    auto s = fmt::format("[FAILED] attempt {}/{}", ith_attempt, max_attempts);
+                    pub->publish(target_pub_msg, s);
+                }
             }
         }
 
@@ -703,9 +728,10 @@ class AsyncActionOutputPort : public IStartStopProtocol
             auto pub = ds.get_debug_pub_source_data_sending();
             if (pub != nullptr) {
                 typename SourceData_t::PubVisualizationMsgType_t source_pub_msg;
-                source_data->to_publish_visualization(source_pub_msg);
-                auto s = fmt::format("[SENDING] attempt {}/{}", ith_attempt, max_attempts);
-                pub->publish(source_pub_msg, s);
+                if (source_data->to_publish_visualization(source_pub_msg) == 0) {
+                    auto s = fmt::format("[SENDING] attempt {}/{}", ith_attempt, max_attempts);
+                    pub->publish(source_pub_msg, s);
+                }
             }
         }
 
@@ -713,9 +739,10 @@ class AsyncActionOutputPort : public IStartStopProtocol
             auto pub = ds.get_debug_pub_target_data_sending();
             if (pub != nullptr) {
                 typename TargetData_t::PubVisualizationMsgType_t target_pub_msg;
-                target_data->to_publish_visualization(target_pub_msg);
-                auto s = fmt::format("[SENDING] attempt {}/{}", ith_attempt, max_attempts);
-                pub->publish(target_pub_msg, s);
+                if (target_data->to_publish_visualization(target_pub_msg) == 0) {
+                    auto s = fmt::format("[SENDING] attempt {}/{}", ith_attempt, max_attempts);
+                    pub->publish(target_pub_msg, s);
+                }
             }
         }
 #else
@@ -752,18 +779,20 @@ class AsyncActionOutputPort : public IStartStopProtocol
             auto pub = ds.get_debug_pub_source_data_succeeded();
             if (pub != nullptr) {
                 typename SourceData_t::PubVisualizationMsgType_t source_pub_msg;
-                source_data->to_publish_visualization(source_pub_msg);
-                auto s = fmt::format("[SENT] attempt {}/{}", ith_attempt, max_attempts);
-                pub->publish(source_pub_msg, s);
+                if (source_data->to_publish_visualization(source_pub_msg) == 0) {
+                    auto s = fmt::format("[SENT] attempt {}/{}", ith_attempt, max_attempts);
+                    pub->publish(source_pub_msg, s);
+                }
             }
         }
         if (target_data != nullptr) {
             auto pub = ds.get_debug_pub_target_data_succeeded();
             if (pub != nullptr) {
                 typename TargetData_t::PubVisualizationMsgType_t target_pub_msg;
-                target_data->to_publish_visualization(target_pub_msg);
-                auto s = fmt::format("[SENT] attempt {}/{}", ith_attempt, max_attempts);
-                pub->publish(target_pub_msg, s);
+                if (target_data->to_publish_visualization(target_pub_msg) == 0) {
+                    auto s = fmt::format("[SENT] attempt {}/{}", ith_attempt, max_attempts);
+                    pub->publish(target_pub_msg, s);
+                }
             }
         }
 #else
@@ -789,16 +818,18 @@ class AsyncActionOutputPort : public IStartStopProtocol
             auto pub = m_data_pub_source_data;
             if (pub != nullptr) {
                 typename SourceData_t::PubDataMsgType_t source_pub_msg;
-                source_data->to_publish_data(source_pub_msg);
-                pub->publish(source_pub_msg);
+                if (source_data->to_publish_data(source_pub_msg) == 0) {
+                    pub->publish(source_pub_msg);
+                }
             }
         }
         if (target_data != nullptr) {
             auto pub = m_data_pub_target_data;
             if (pub != nullptr) {
                 typename TargetData_t::PubDataMsgType_t target_pub_msg;
-                target_data->to_publish_data(target_pub_msg);
-                pub->publish(target_pub_msg);
+                if (target_data->to_publish_data(target_pub_msg) == 0) {
+                    pub->publish(target_pub_msg);
+                }
             }
         }
         return 0;
@@ -818,16 +849,18 @@ class AsyncActionOutputPort : public IStartStopProtocol
             auto pub = m_vis_pub_source_data;
             if (pub != nullptr) {
                 typename SourceData_t::PubVisualizationMsgType_t source_pub_msg;
-                source_data->to_publish_visualization(source_pub_msg);
-                pub->publish(source_pub_msg);
+                if (source_data->to_publish_visualization(source_pub_msg) == 0) {
+                    pub->publish(source_pub_msg);
+                }
             }
         }
         if (target_data != nullptr) {
             auto pub = m_vis_pub_target_data;
             if (pub != nullptr) {
                 typename TargetData_t::PubVisualizationMsgType_t target_pub_msg;
-                target_data->to_publish_visualization(target_pub_msg);
-                pub->publish(target_pub_msg);
+                if (target_data->to_publish_visualization(target_pub_msg) == 0) {
+                    pub->publish(target_pub_msg);
+                }
             }
         }
 #else
@@ -869,6 +902,76 @@ class AsyncActionOutputPort : public IStartStopProtocol
         RDX_PERF_SCOPE("out_to_target_data");
         request.to_target_data(target_data);
         return 0;
+    }
+
+    /**
+     * @brief Recompute cached downstream frame payload policy flags from m_downstreams.
+     */
+    void _refresh_downstream_payload_policies()
+    {
+        bool has_keep = false;
+        bool has_detach = false;
+        for (const auto &ds : m_downstreams) {
+            if (ds.get_downstream_spec().get_frame_payload_policy() == FramePayloadPolicy::Detach) {
+                has_detach = true;
+            } else {
+                has_keep = true;
+            }
+        }
+        m_has_keep_downstream = has_keep;
+        m_has_detach_downstream = has_detach;
+    }
+
+    /**
+     * @brief Check whether any pixel-consuming data, visualization, or debug publisher is active.
+     * @return True if any source/target data, visualization, or downstream debug publisher is enabled.
+     */
+    bool _has_pixel_consuming_publisher() const
+    {
+        if (m_data_pub_source_data != nullptr ||
+            m_data_pub_target_data != nullptr ||
+            m_vis_pub_source_data != nullptr ||
+            m_vis_pub_target_data != nullptr) {
+            return true;
+        }
+        return m_publish_to_debug_topic.load();
+    }
+
+    /**
+     * @brief Create target data from a delivery request honoring the given FramePayloadPolicy.
+     * @details Calls `_create_target_data(target_data, request)` for Keep. For Detach, dispatches
+     *          to `request.to_target_data(target_data, payload_policy)` when available, otherwise
+     *          falls back to `_create_target_data(target_data, request)` followed by
+     *          `image_utils::detach_goal_frame_payload(target_data.get_goal())`.
+     * @param target_data Output target data populated from request.
+     * @param request Delivery request to convert.
+     * @param payload_policy Requested frame payload policy.
+     * @return 0 on success, non-zero on failure.
+     */
+    int _create_target_data_with_policy(TargetData_t &target_data,
+                                        const DeliveryRequest_t &request,
+                                        FramePayloadPolicy payload_policy)
+    {
+        if (payload_policy == FramePayloadPolicy::Keep) {
+            return _create_target_data(target_data, request);
+        }
+
+        if constexpr (requires(const DeliveryRequest_t &req,
+                               TargetData_t &td,
+                               FramePayloadPolicy policy) {
+                          {
+                              req.to_target_data(td, policy)
+                          } -> std::convertible_to<int>;
+                      }) {
+            RDX_PERF_SCOPE("out_to_target_data");
+            return request.to_target_data(target_data, payload_policy);
+        } else {
+            const int ret = _create_target_data(target_data, request);
+            if (ret == 0) {
+                image_utils::detach_goal_frame_payload(target_data.get_goal());
+            }
+            return ret;
+        }
     }
 
     //! preprocess the delivery task, and transform it to the target data
@@ -984,8 +1087,12 @@ class AsyncActionOutputPort : public IStartStopProtocol
         RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Precondition is satisfied, start delivery ...");
 
         // create target delivery data
+        const bool pure_detach = m_has_detach_downstream && !needs_outgoing_frame_payload();
         TargetData_t target_data;
-        _create_target_data(target_data, task.get_request());
+        _create_target_data_with_policy(
+            target_data,
+            task.get_request(),
+            pure_detach ? FramePayloadPolicy::Detach : FramePayloadPolicy::Keep);
 #ifdef RDX_ENABLE_PERF_PROFILE
         const int64_t _rdx_target_fn = ::redoxi_works::perf_detail::extract_goal_frame_num(target_data.get_goal());
         if (_rdx_target_fn >= 0) {
@@ -1029,16 +1136,44 @@ class AsyncActionOutputPort : public IStartStopProtocol
         DeliveryResult_t result;
         {
             bool delivered_to_any_downstream = false;
+            static constexpr bool kHasPolicyAwareConversion =
+                requires(const DeliveryRequest_t &req, TargetData_t &td, FramePayloadPolicy policy) {
+                    {
+                        req.to_target_data(td, policy)
+                    } -> std::convertible_to<int>;
+                };
+            std::optional<TargetData_t> detached_target_data;
 
             // deliver to all downstreams, if any delivery succeeds, the result is regarded as success
             for (auto &ds : m_downstreams) {
+                TargetData_t *ds_target_ptr = &target_data;
+                if (!pure_detach &&
+                    ds.get_downstream_spec().get_frame_payload_policy() == FramePayloadPolicy::Detach) {
+                    if (!detached_target_data.has_value()) {
+                        if constexpr (kHasPolicyAwareConversion) {
+                            if (!m_cb_on_deliver_task_begin) {
+                                detached_target_data.emplace();
+                                _create_target_data_with_policy(
+                                    *detached_target_data, task.get_request(), FramePayloadPolicy::Detach);
+                            } else {
+                                detached_target_data.emplace(target_data);
+                                image_utils::detach_goal_frame_payload(detached_target_data->get_goal());
+                            }
+                        } else {
+                            detached_target_data.emplace(target_data);
+                            image_utils::detach_goal_frame_payload(detached_target_data->get_goal());
+                        }
+                    }
+                    ds_target_ptr = &detached_target_data.value();
+                }
+
                 SendResult_t result_for_ds;
-                auto ret = _deliver_data_with_retry(&result_for_ds, target_data,
+                auto ret = _deliver_data_with_retry(&result_for_ds, *ds_target_ptr,
                                                     ds, task.get_request(), request_delivery_policy);
 
                 // notify the callback
                 if (m_cb_on_deliver_to_downstream_finish) {
-                    m_cb_on_deliver_to_downstream_finish(target_data, result_for_ds, task.get_request(), ds);
+                    m_cb_on_deliver_to_downstream_finish(*ds_target_ptr, result_for_ds, task.get_request(), ds);
                 }
                 if (ret != 0) {
                     RDX_INFO_DEV(m_node_logger, __func__,
@@ -1333,6 +1468,10 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
     // downstreams
     std::vector<Downstream_t> m_downstreams;
+
+    // cached downstream frame payload policy summary
+    bool m_has_keep_downstream{false};
+    bool m_has_detach_downstream{false};
 
     // the parent node
     rclcpp::Node *m_parent_node = nullptr;

@@ -833,6 +833,24 @@ class DefaultDownstreamSpec
         this->delivery_policy = policy;
     }
 
+    /**
+     * @brief Get the frame payload policy for this downstream edge.
+     * @return Configured FramePayloadPolicy (defaults to FramePayloadPolicy::Keep).
+     */
+    virtual FramePayloadPolicy get_frame_payload_policy() const
+    {
+        return this->frame_payload_policy;
+    }
+
+    /**
+     * @brief Set the frame payload policy for this downstream edge.
+     * @param policy Frame payload policy governing pixel retention or detachment.
+     */
+    virtual void set_frame_payload_policy(FramePayloadPolicy policy)
+    {
+        this->frame_payload_policy = policy;
+    }
+
     //! Get whether to use debug publish
     virtual bool get_use_debug_publish() const
     {
@@ -950,6 +968,9 @@ class DefaultDownstreamSpec
     //! The delivery policy
     DeliveryPolicy_t delivery_policy;
 
+    //! Policy governing whether outgoing frame pixel payloads are kept or detached
+    FramePayloadPolicy frame_payload_policy{FramePayloadPolicy::Keep};
+
     //! Whether to use debug publish
     bool create_debug_pub{false};
 
@@ -967,6 +988,7 @@ class DefaultDownstreamSpec
     JS_OBJECT(JS_MEMBER(name),
               JS_MEMBER(action_name),
               JS_MEMBER(delivery_policy),
+              JS_MEMBER(frame_payload_policy),
               JS_MEMBER(create_debug_pub),
               JS_MEMBER(debug_topic_source_data_sending),
               JS_MEMBER(debug_topic_source_data_succeeded),

@@ -33,10 +33,9 @@ class FrameMediator
 
   public:
     /**
-     * @brief Construct from metadata only, assuming the frame is all black.
+     * @brief Construct from metadata only without pixel data.
      * @param frame_metadata The frame metadata.
-     * @note Assumes frame_metadata contains valid width and height
-     * @note Assumes frame_metadata contains valid encoding that matches OpenCV format
+     * @note Resulting mediator reports has_image_data() == false while preserving metadata.
      */
     explicit FrameMediator(const Metadata_t &frame_metadata);
 
@@ -70,11 +69,21 @@ class FrameMediator
 
     /**
      * @brief Construct from frame message.
-     * @param frame_msg The frame message.
+     * @param frame_msg Non-null pointer to the frame message.
+     * @throws std::runtime_error if frame_msg is nullptr or incompatible with its metadata.
      * @note Assumes frame_msg pointer remains valid during object lifetime
-     * @note Assumes if frame_msg contains image data, it has valid encoding
+     * @note Supports metadata-only frame messages with empty raw_image and invalid shm_token
      */
     explicit FrameMediator(const FrameMsg_t *frame_msg);
+
+    /**
+     * @brief Check whether this mediator currently holds accessible pixel data.
+     * @details Returns true when backed by a non-empty cv::Mat or by a Frame message with
+     *          non-empty raw_image data or a valid shared-memory token. Returns false for
+     *          metadata-only frames (including frames whose payloads have been detached).
+     * @return True if pixel data is present, false otherwise.
+     */
+    bool has_image_data() const noexcept;
 
     /**
      * @brief Construct from image message.
@@ -122,10 +131,11 @@ class FrameMediator
      * @brief Convert to frame message with optional encoding conversion.
      * @param frame_msg Output frame message.
      * @param encoding Optional target encoding.
-     * @param storage_options Optional storage options, if not set, use default options
+     * @param storage_options Optional storage options, if not set, use default options.
      * @return 0 on success.
-     * @note Assumes if encoding is provided, it's a valid OpenCV format
-     * @note Assumes conversion between source and target encoding is possible
+     * @note For metadata-only frames (!has_image_data()), preserves metadata (and x_* / any_data
+     *       when constructed from a Frame message) and clears pixel buffers and shm_token without
+     *       zeroing width, height, or encoding.
      */
     int to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
                      std::optional<std::string> encoding = std::nullopt,
@@ -133,11 +143,10 @@ class FrameMediator
 
     /**
      * @brief Convert to image message with optional encoding conversion.
-     * @param image_msg Output image message.
+     * @param image_msg Output image message (cleared to an empty Image when !has_image_data()).
      * @param encoding Optional target encoding.
      * @return 0 on success.
-     * @note Assumes if encoding is provided, it's a valid OpenCV format
-     * @note Assumes conversion between source and target encoding is possible
+     * @note Returns an empty sensor_msgs::msg::Image with 0 without throwing for metadata-only frames.
      */
     int to_image_msg(sensor_msgs::msg::Image &image_msg,
                      std::optional<std::string> encoding = std::nullopt) const;

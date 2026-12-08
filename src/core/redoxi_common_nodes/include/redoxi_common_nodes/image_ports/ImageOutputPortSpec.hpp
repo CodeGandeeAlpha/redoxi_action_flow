@@ -69,12 +69,22 @@ struct FrameWithMetadata {
         }
     }
 
+    /**
+     * @brief Create a FrameMediator referencing this frame's data and metadata.
+     * @details When holding RawData_t with an empty cv::Mat, constructs a metadata-only
+     *          FrameMediator so non-zero metadata dimensions and encoding are preserved cleanly.
+     * @return FrameMediator over the underlying frame or metadata.
+     */
     image_utils::FrameMediator to_frame_mediator() const
     {
         if (std::holds_alternative<Frame_t>(this->data)) {
             return image_utils::FrameMediator(&std::get<Frame_t>(this->data));
         } else {
-            return image_utils::FrameMediator(std::get<RawData_t>(this->data).image, std::get<RawData_t>(this->data).metadata);
+            const auto &raw_data = std::get<RawData_t>(this->data);
+            if (raw_data.image.empty()) {
+                return image_utils::FrameMediator(raw_data.metadata);
+            }
+            return image_utils::FrameMediator(raw_data.image, raw_data.metadata);
         }
     }
 
@@ -324,6 +334,9 @@ class DeliveryTargetData : public DeliveryTargetDataBase
     int to_publish_visualization(PubVisualizationMsgType_t &msg) const override
     {
         image_utils::FrameMediator fm(&this->m_goal.frame_bundle.primary_frame);
+        if (!fm.has_image_data()) {
+            return -1;
+        }
         auto ret = fm.to_image_msg(msg);
         return ret;
     }

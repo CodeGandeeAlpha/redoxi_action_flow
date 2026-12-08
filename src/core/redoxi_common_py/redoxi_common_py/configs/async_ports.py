@@ -52,9 +52,42 @@ class DeliveryPolicy(commonTypes.JsonConvertible):
 
 @define(kw_only=True)
 class DownstreamSpec(commonTypes.JsonConvertible):
+    """Configuration for a single downstream action target on an output port.
+
+    Attributes
+    ----------
+    name : str
+        Logical name identifying this downstream target.
+    action_name : str
+        ROS 2 action name served by the downstream node.
+    delivery_policy : DeliveryPolicy
+        Retry, precondition, and drop policy applied to this downstream.
+    frame_payload_policy : FramePayloadPolicy
+        Policy governing whether outgoing frame pixel payloads are kept
+        (``FramePayloadPolicy.Keep``) or detached (``FramePayloadPolicy.Detach``).
+    create_debug_pub : bool
+        Whether to create per-downstream debug visualization publishers.
+    debug_topic_source_data_sending : str | None
+        Optional debug topic for source data before sending.
+    debug_topic_source_data_succeeded : str | None
+        Optional debug topic for source data after accepted delivery.
+    debug_topic_source_data_failed : str | None
+        Optional debug topic for source data after failed delivery.
+    debug_topic_target_data_sending : str | None
+        Optional debug topic for target data before sending.
+    debug_topic_target_data_succeeded : str | None
+        Optional debug topic for target data after accepted delivery.
+    debug_topic_target_data_failed : str | None
+        Optional debug topic for target data after failed delivery.
+    """
+
     name: str = field()
     action_name: str = field()
     delivery_policy: DeliveryPolicy = field(factory=DeliveryPolicy)
+    frame_payload_policy: commonTypes.FramePayloadPolicy = field(
+        default=commonTypes.FramePayloadPolicy.Keep,
+        validator=av.instance_of(commonTypes.FramePayloadPolicy),
+    )
     create_debug_pub: bool = field(default=False)
     debug_topic_source_data_sending: str | None = field(default=None)
     debug_topic_source_data_succeeded: str | None = field(default=None)
