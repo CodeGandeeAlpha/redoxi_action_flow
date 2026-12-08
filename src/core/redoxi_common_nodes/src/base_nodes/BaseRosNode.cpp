@@ -15,11 +15,20 @@ namespace perf_detail
 namespace
 {
 thread_local bool g_step_active = false;
+thread_local int64_t g_step_active_start_ns = 0;
 } // namespace
+
+REDOXI_COMMON_NODES_PUBLIC void mark_step_active_at(int64_t start_ns) noexcept
+{
+    if (!g_step_active) {
+        g_step_active = true;
+        g_step_active_start_ns = start_ns;
+    }
+}
 
 REDOXI_COMMON_NODES_PUBLIC void mark_step_active() noexcept
 {
-    g_step_active = true;
+    mark_step_active_at(::redoxi_works::perf::PerfProfiler::now_ns());
 }
 } // namespace perf_detail
 #endif
@@ -51,7 +60,11 @@ BaseRosNode::BaseRosNode(const std::string &node_name, const std::string &ros_na
 std::shared_future<void> BaseRosNode::_async_stop_step_thread()
 {
     // make sure the step thread cannot proceed anymore
-    m_step_running = false;
+    {
+        std::lock_guard<std::mutex> lock(m_step_mutex);
+        m_step_running = false;
+    }
+    m_step_cv.notify_all();
 
     auto promise = std::make_shared<std::promise<void>>();
     auto future = promise->get_future();
@@ -118,31 +131,64 @@ void BaseRosNode::_start_step_thread()
 
 void BaseRosNode::_internal_start_step_thread()
 {
-    m_step_running = true;
+    std::lock_guard<std::mutex> lifecycle_lock(m_step_lifecycle_mutex);
+    if (m_step_thread && m_step_thread->joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(m_step_mutex);
+            m_step_running = false;
+        }
+        m_step_cv.notify_all();
+        _on_before_stop_step_thread();
+        if (m_step_thread->get_id() != std::this_thread::get_id()) {
+            m_step_thread->join();
+            m_step_thread.reset();
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_step_mutex);
+        m_step_running = true;
+    }
     auto interval = m_runtime_config->step_interval;
 
     m_step_thread = std::make_shared<std::thread>([this, interval]() {
         RDX_PERF_NODE_SCOPE(this->get_name());
-        while (rclcpp::ok() && m_step_running) {
+        while (rclcpp::ok() && m_step_running.load()) {
             // sleep no more than interval, taking into account the time taken by _step()
             auto start = std::chrono::steady_clock::now();
 #ifdef RDX_ENABLE_PERF_PROFILE
             perf_detail::g_step_active = false;
+            perf_detail::g_step_active_start_ns = 0;
 #endif
             _step();
             auto end = std::chrono::steady_clock::now();
             auto elapsed = end - start;
 #ifdef RDX_ENABLE_PERF_PROFILE
             const int64_t start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count();
-            const int64_t dur_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+            const int64_t end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count();
             if (perf_detail::g_step_active) {
-                ::redoxi_works::perf::PerfProfiler::record_event_explicit("node_step_active", start_ns, dur_ns);
+                int64_t active_start_ns = perf_detail::g_step_active_start_ns;
+                if (active_start_ns < start_ns) {
+                    active_start_ns = start_ns;
+                } else if (active_start_ns > end_ns) {
+                    active_start_ns = end_ns;
+                }
+                const int64_t wait_ns = active_start_ns - start_ns;
+                if (wait_ns > 0) {
+                    RDX_PERF_IDLE_STEP(wait_ns);
+                }
+                const int64_t active_dur_ns = end_ns - active_start_ns;
+                ::redoxi_works::perf::PerfProfiler::record_event_explicit("node_step_active", active_start_ns, active_dur_ns);
             } else {
+                const int64_t dur_ns = end_ns >= start_ns ? (end_ns - start_ns) : 0;
                 RDX_PERF_IDLE_STEP(dur_ns);
             }
 #endif
-            if (elapsed < interval) {
-                std::this_thread::sleep_for(interval - elapsed);
+            if (elapsed < interval && m_step_running.load() && rclcpp::ok()) {
+                std::unique_lock<std::mutex> lock(m_step_mutex);
+                m_step_cv.wait_for(lock, interval - elapsed, [this]() {
+                    return !m_step_running.load() || !rclcpp::ok();
+                });
             }
         }
     });
@@ -155,10 +201,19 @@ void BaseRosNode::_stop_step_thread()
 
 void BaseRosNode::_internal_stop_step_thread()
 {
+    std::lock_guard<std::mutex> lifecycle_lock(m_step_lifecycle_mutex);
     //! Stop step thread
-    m_step_running = false;
+    {
+        std::lock_guard<std::mutex> lock(m_step_mutex);
+        m_step_running = false;
+    }
+    m_step_cv.notify_all();
+    _on_before_stop_step_thread();
     if (m_step_thread && m_step_thread->joinable()) {
-        m_step_thread->join();
+        if (m_step_thread->get_id() != std::this_thread::get_id()) {
+            m_step_thread->join();
+            m_step_thread.reset();
+        }
     }
 }
 

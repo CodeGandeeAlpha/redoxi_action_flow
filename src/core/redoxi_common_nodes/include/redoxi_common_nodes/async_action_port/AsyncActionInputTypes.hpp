@@ -86,6 +86,7 @@ template <TimeDurationConcept TTimeUnit, RosActionConcept TAction>
 struct DefaultInitConfig {
     using TimeUnit_t = TTimeUnit;
     using ActionType_t = TAction;
+    inline static constexpr int64_t DefaultBufferCapacity = 8;
     inline static constexpr TimeUnit_t DefaultGoalResultExpireTime{std::chrono::milliseconds(1000)};
     virtual ~DefaultInitConfig() = default;
 
@@ -127,7 +128,7 @@ struct DefaultInitConfig {
     }
 
   protected:
-    int64_t buffer_capacity = -1;
+    int64_t buffer_capacity = DefaultBufferCapacity;
     std::string action_name;
     TimeUnit_t goal_result_expire_time = DefaultGoalResultExpireTime;
     std::string _action_goal_type = rosidl_generator_traits::name<typename ActionType_t::Goal>();

@@ -1,14 +1,24 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <json_struct/json_struct.h>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <thread>
 #include <typeinfo>
+#include <utility>
+#include <variant>
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
+#include <redoxi_common_cpp/image_proc/frame_payload_utils.hpp>
 #include <redoxi_common_nodes/visibility_control.h>
 #include <redoxi_common_nodes/base_nodes/OpenCloseNode.hpp>
+#include <redoxi_common_nodes/driver_nodes/OrderedCompletionBuffer.hpp>
 #include <redoxi_common_nodes/port_handlers/PullProcessSendHandler.hpp>
 #include <redoxi_common_nodes/image_ports/AsyncImageInputPort.hpp>
 #include <redoxi_common_nodes/detection_ports/DetectionRequestOutputPort.hpp>
@@ -46,6 +56,11 @@ class CallActionDriverBase : public OpenCloseNode
     using BaseInitConfig_t = BaseNode_t::InitConfig_t;
     using BaseRuntimeConfig_t = BaseNode_t::RuntimeConfig_t;
     using BaseNode_t::BaseNode_t;
+
+    /**
+     * @brief Destructor ensuring step and ordered-emitter threads join before ports are destroyed.
+     */
+    virtual ~CallActionDriverBase() noexcept;
 
   public:
     //! types of the input port of this node, which accepts incoming requests
@@ -116,6 +131,7 @@ class CallActionDriverBase : public OpenCloseNode
     int _start() override;
     int _stop() override;
     void _step() override;
+    void _on_before_stop_step_thread() override;
     int _update_init_config(std::shared_ptr<BaseInitConfig_t> init_config) override;
     int _update_runtime_config(std::shared_ptr<BaseRuntimeConfig_t> runtime_config) override;
 
@@ -166,6 +182,131 @@ class CallActionDriverBase : public OpenCloseNode
     std::shared_ptr<InputRequestHandler_t> m_input_request_handler;
 
   private:
+    using CalleeWrappedResult_t =
+        typename rclcpp_action::ClientGoalHandle<typename CalleeTypes::RequestOutputAction_t>::WrappedResult;
+
+    struct OrderedCalleeCompletion {
+        CalleeWrappedResult_t wrapped_result;
+        typename CalleeTypes::RequestOutputRequest_t callee_request;
+        typename CalleeTypes::Downstream_t downstream;
+#ifdef RDX_ENABLE_PERF_PROFILE
+        int64_t roundtrip_start_ns{0};
+        int64_t sent_ack_ns{0};
+        int64_t result_recv_ns{0};
+        std::array<uint8_t, 16> msg_uuid{};
+        std::array<uint8_t, 16> task_id{};
+        int64_t frame_num{-1};
+        std::array<uint8_t, 16> goal_uuid{};
+#endif
+    };
+
+    using OrderedBuffer_t = OrderedCompletionBuffer<OrderedCalleeCompletion>;
+
+    struct ConcurrentDispatchSlot {
+        std::shared_ptr<OrderedBuffer_t> ordered_buffer;
+        uint64_t seq{0};
+        std::atomic<bool> resolved{false};
+        typename CalleeTypes::RequestOutputRequest_t callee_request;
+        typename CalleeTypes::Downstream_t downstream;
+#ifdef RDX_ENABLE_PERF_PROFILE
+        int64_t roundtrip_start_ns{0};
+        std::atomic<int64_t> sent_ack_ns{0};
+        std::array<uint8_t, 16> msg_uuid{};
+        std::array<uint8_t, 16> task_id{};
+        int64_t frame_num{-1};
+#endif
+
+        ~ConcurrentDispatchSlot()
+        {
+            if (ordered_buffer && !resolved.exchange(true, std::memory_order_acq_rel)) {
+                ordered_buffer->fail(seq);
+            }
+        }
+    };
+
+    //! Clone a callee request for the completion slot without copying bulk pixels when output detaches.
+    static typename CalleeTypes::RequestOutputRequest_t
+        _clone_callee_request_for_slot(const typename CalleeTypes::RequestOutputRequest_t &src,
+                                       bool need_frame_payload)
+    {
+        if (!need_frame_payload) {
+            if constexpr (requires(const typename CalleeTypes::RequestOutputSourceData_t &s,
+                                   typename CalleeTypes::RequestOutputSourceData_t &d) {
+                              std::holds_alternative<redoxi_public_msgs::msg::Frame>(s.get_primary_frame().data);
+                              d.get_primary_frame().from_frame_msg(
+                                  std::declval<const redoxi_public_msgs::msg::Frame &>());
+                              d.set_uuid(s.get_uuid());
+                          }) {
+                typename CalleeTypes::RequestOutputRequest_t dst;
+                dst.copy_meta_info_from(src);
+                if (const auto *policy = src.get_delivery_policy()) {
+                    dst.set_delivery_policy(*policy);
+                }
+                if constexpr (requires { dst.auxiliary_data = src.auxiliary_data; }) {
+                    dst.auxiliary_data = src.auxiliary_data;
+                }
+
+                const auto &src_data = src.get_source_data();
+                auto &dst_data = dst.get_source_data();
+                dst_data.set_uuid(src_data.get_uuid());
+                if constexpr (requires { dst_data.auxiliary_data = src_data.auxiliary_data; }) {
+                    dst_data.auxiliary_data = src_data.auxiliary_data;
+                }
+
+                auto copy_detached_fwm = [](const auto &src_fwm, auto &dst_fwm) {
+                    using FrameMsg_t = redoxi_public_msgs::msg::Frame;
+                    FrameMsg_t detached;
+                    if (std::holds_alternative<FrameMsg_t>(src_fwm.data)) {
+                        image_utils::copy_frame_without_payload(std::get<FrameMsg_t>(src_fwm.data), detached);
+                    } else {
+                        detached.metadata = src_fwm.get_metadata();
+                        image_utils::detach_frame_payload(detached);
+                    }
+                    dst_fwm.from_frame_msg(detached);
+                };
+
+                copy_detached_fwm(src_data.get_primary_frame(), dst_data.get_primary_frame());
+                if constexpr (requires {
+                                  src_data.get_secondary_frames();
+                                  dst_data.get_secondary_frames();
+                              }) {
+                    const auto &src_secs = src_data.get_secondary_frames();
+                    auto &dst_secs = dst_data.get_secondary_frames();
+                    dst_secs.resize(src_secs.size());
+                    for (std::size_t i = 0; i < src_secs.size(); ++i) {
+                        copy_detached_fwm(src_secs[i], dst_secs[i]);
+                    }
+                }
+                return dst;
+            }
+        }
+
+        typename CalleeTypes::RequestOutputRequest_t dst = src;
+        dst.send_goal_options = {};
+        return dst;
+    }
+
+    //! Start the single-threaded ordered completion emitter when max_concurrent_calls > 1.
+    void _start_ordered_emitter_thread();
+
+    //! Abort and join the ordered completion emitter thread if running.
+    void _stop_ordered_emitter_thread() noexcept;
+
+    //! Emitter thread body draining completed callee results in strict dispatch_seq order.
+    void _ordered_emitter_loop(std::shared_ptr<OrderedBuffer_t> ordered_buffer);
+
+    //! Wait until all sequences prior to target_seq have emitted downstream (and optionally active == 0).
+    bool _wait_for_barrier_emitted(uint64_t target_seq, bool require_zero_active);
+
+    //! Wait for an available concurrency slot when max_concurrent_calls > 1.
+    bool _acquire_concurrency_permit();
+
+    //! Process a succeeded callee result and push the outgoing request to m_output_port.
+    void _emit_callee_result_to_output(
+        std::shared_ptr<const typename CalleeTypes::RequestOutputActionResult_t> callee_result,
+        const typename CalleeTypes::RequestOutputRequest_t &delivery_request,
+        const typename CalleeTypes::Downstream_t &downstream);
+
     //! after the request is sent to the callee
     //! if you want to get result from goal handle, do it here
     //! you can async_get_result() and then choose to wait synchronously or asynchronously
@@ -193,7 +334,21 @@ class CallActionDriverBase : public OpenCloseNode
         out_callee_request->set_source_task_metadata(task_metadata);
         out_callee_request->set_control_signal_code(signal_code);
 
-        // TODO: request uuid?
+        const bool use_concurrent = (m_max_concurrent_calls > 1);
+        const bool is_barrier_signal =
+            (signal_code == ControlSignalCode::Flush || signal_code == ControlSignalCode::Terminate);
+        if (use_concurrent) {
+            if (is_barrier_signal) {
+                if (!_wait_for_barrier_emitted(m_next_dispatch_seq, true)) {
+                    return -1;
+                }
+            } else if (m_barrier_pending_seq > 0) {
+                if (!_wait_for_barrier_emitted(m_barrier_pending_seq, false)) {
+                    return -1;
+                }
+                m_barrier_pending_seq = 0;
+            }
+        }
 
         // call class member function
         auto ret_member = _on_process_input_request(out_callee_request,
@@ -218,6 +373,95 @@ class CallActionDriverBase : public OpenCloseNode
         if (ret_user != 0) {
             RDX_INFO_DEV(this, __func__, false, "Error in user-defined processing of input request, ret={}", ret_user);
             return ret_user;
+        }
+
+        if (use_concurrent) {
+            const auto effective_signal = out_callee_request->get_control_signal_code();
+            const bool effective_barrier =
+                (effective_signal == ControlSignalCode::Flush || effective_signal == ControlSignalCode::Terminate);
+            if (effective_barrier && !is_barrier_signal) {
+                if (!_wait_for_barrier_emitted(m_next_dispatch_seq, true)) {
+                    return -1;
+                }
+            }
+
+            std::shared_ptr<OrderedBuffer_t> ordered_buffer;
+            {
+                std::lock_guard<std::mutex> lock(m_concurrency_mutex);
+                ordered_buffer = m_ordered_buffer;
+            }
+            if (!ordered_buffer || !m_callee_port || m_callee_port->get_downstreams().empty()) {
+                return -1;
+            }
+
+            if (!_acquire_concurrency_permit()) {
+                return -1;
+            }
+
+            const uint64_t seq = m_next_dispatch_seq++;
+            if (effective_barrier) {
+                m_barrier_pending_seq = seq + 1;
+            }
+
+            auto slot = std::make_shared<ConcurrentDispatchSlot>();
+            slot->ordered_buffer = std::move(ordered_buffer);
+            slot->seq = seq;
+            const bool need_frame_payload = !m_output_port || m_output_port->needs_outgoing_frame_payload();
+            slot->callee_request = _clone_callee_request_for_slot(*out_callee_request, need_frame_payload);
+            slot->downstream = m_callee_port->get_downstreams().front();
+#ifdef RDX_ENABLE_PERF_PROFILE
+            slot->roundtrip_start_ns = _rdx_req_start_ns;
+            slot->msg_uuid = ::redoxi_works::perf::to_uuid_array(out_callee_request->get_source_data().get_uuid());
+            slot->task_id = ::redoxi_works::perf::to_uuid_array(out_callee_request->get_source_task_metadata().source_task_id);
+            const int64_t src_frame_num =
+                ::redoxi_works::perf_detail::extract_source_data_frame_num(out_callee_request->get_source_data());
+            slot->frame_num = (src_frame_num >= 0)
+                                  ? src_frame_num
+                                  : ::redoxi_works::perf_detail::extract_goal_frame_num(*source_data->get_goal());
+#endif
+
+            {
+                std::lock_guard<std::mutex> lock(m_pending_slots_mutex);
+                if (m_pending_slots.size() > 64) {
+                    for (auto it = m_pending_slots.begin(); it != m_pending_slots.end();) {
+                        if (it->second.expired()) {
+                            it = m_pending_slots.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+                m_pending_slots[out_callee_request->get_source_data().get_uuid()] = slot;
+            }
+
+            auto prev_result_cb = std::move(out_callee_request->send_goal_options.result_callback);
+            out_callee_request->send_goal_options.result_callback =
+                [slot, prev_result_cb = std::move(prev_result_cb)](const CalleeWrappedResult_t &wrapped_result) mutable {
+                    if (!slot->resolved.exchange(true, std::memory_order_acq_rel)) {
+                        if (wrapped_result.code == rclcpp_action::ResultCode::SUCCEEDED && wrapped_result.result) {
+                            OrderedCalleeCompletion completion;
+                            completion.wrapped_result = wrapped_result;
+                            completion.callee_request = std::move(slot->callee_request);
+                            completion.downstream = slot->downstream;
+#ifdef RDX_ENABLE_PERF_PROFILE
+                            completion.roundtrip_start_ns = slot->roundtrip_start_ns;
+                            completion.sent_ack_ns = slot->sent_ack_ns.load(std::memory_order_acquire);
+                            completion.result_recv_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+                            completion.msg_uuid = slot->msg_uuid;
+                            completion.task_id = slot->task_id;
+                            completion.frame_num = slot->frame_num;
+                            completion.goal_uuid = ::redoxi_works::perf::to_uuid_array(to_boost_uuid(wrapped_result.goal_id));
+#endif
+                            slot->ordered_buffer->complete(slot->seq, std::move(completion));
+                        } else {
+                            slot->ordered_buffer->fail(slot->seq);
+                        }
+                    }
+                    if (prev_result_cb) {
+                        prev_result_cb(wrapped_result);
+                    }
+                };
+            return 0;
         }
 
 #ifdef RDX_ENABLE_PERF_PROFILE
@@ -270,6 +514,20 @@ class CallActionDriverBase : public OpenCloseNode
         return 0;
     }
 
+    int64_t m_max_concurrent_calls{1};
+    std::mutex m_concurrency_mutex;
+    std::condition_variable m_concurrency_cv;
+    int64_t m_active_callee_calls{0};
+    uint64_t m_completed_emit_count{0};
+    std::atomic<bool> m_concurrent_aborting{false};
+    uint64_t m_next_dispatch_seq{0};
+    uint64_t m_barrier_pending_seq{0};
+    std::shared_ptr<OrderedBuffer_t> m_ordered_buffer;
+    std::mutex m_emitter_lifecycle_mutex;
+    std::shared_ptr<std::thread> m_ordered_emitter_thread;
+    std::mutex m_pending_slots_mutex;
+    std::map<boost::uuids::uuid, std::weak_ptr<ConcurrentDispatchSlot>> m_pending_slots;
+
 #ifdef RDX_ENABLE_PERF_PROFILE
     std::mutex m_perf_callee_start_mutex;
     std::map<boost::uuids::uuid, int64_t> m_perf_callee_start_ns;
@@ -312,11 +570,302 @@ struct CallActionDriverRuntimeConfig : public OpenCloseNode::RuntimeConfig_t {
     //! if true, the driver will block the incoming requests until the previous request is processed
     bool enable_blocking_mode = false;
 
+    /**
+     * @brief Maximum number of concurrent in-flight callee action calls.
+     * @details Default is 1 (strict synchronous FIFO bypass with zero reordering overhead).
+     *          Values > 1 enable bounded concurrent dispatch with ordered downstream emission.
+     *          Must be >= 1.
+     */
+    int64_t max_concurrent_calls = 1;
+
     JS_OBJECT_WITH_SUPER(JS_SUPER(OpenCloseNode::RuntimeConfig_t),
                          JS_MEMBER(callee_request_enqueue_policy),
                          JS_MEMBER(driver_output_enqueue_policy),
-                         JS_MEMBER(enable_blocking_mode));
+                         JS_MEMBER(enable_blocking_mode),
+                         JS_MEMBER(max_concurrent_calls));
 };
+
+template <AsyncActionInputPortConcept InputPortType,
+          AsyncActionOutputPortConcept CalleeRequestPortType,
+          AsyncActionOutputPortConcept OutputPortType>
+CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
+    ~CallActionDriverBase() noexcept
+{
+    _stop_step_thread();
+    try {
+        m_async_task_group.wait();
+    } catch (...) {
+    }
+    _stop_ordered_emitter_thread();
+    if (m_input_port) {
+        m_input_port->abort_pop();
+    }
+    if (m_callee_port) {
+        m_callee_port->abort_waiting();
+        try {
+            m_callee_port->wait_for_all_requests();
+        } catch (...) {
+        }
+    }
+    if (m_output_port) {
+        m_output_port->abort_waiting();
+        try {
+            m_output_port->wait_for_all_requests();
+        } catch (...) {
+        }
+    }
+}
+
+template <AsyncActionInputPortConcept InputPortType,
+          AsyncActionOutputPortConcept CalleeRequestPortType,
+          AsyncActionOutputPortConcept OutputPortType>
+void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
+    _on_before_stop_step_thread()
+{
+    if (m_input_port) {
+        m_input_port->abort_pop();
+    }
+    std::shared_ptr<OrderedBuffer_t> ordered_buffer;
+    {
+        std::lock_guard<std::mutex> lock(m_concurrency_mutex);
+        m_concurrent_aborting.store(true, std::memory_order_release);
+        ordered_buffer = m_ordered_buffer;
+    }
+    m_concurrency_cv.notify_all();
+    if (ordered_buffer) {
+        ordered_buffer->abort();
+    }
+    if (m_callee_port) {
+        m_callee_port->abort_waiting();
+    }
+    if (m_output_port) {
+        m_output_port->abort_waiting();
+    }
+}
+
+template <AsyncActionInputPortConcept InputPortType,
+          AsyncActionOutputPortConcept CalleeRequestPortType,
+          AsyncActionOutputPortConcept OutputPortType>
+void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
+    _start_ordered_emitter_thread()
+{
+    std::lock_guard<std::mutex> lifecycle_lock(m_emitter_lifecycle_mutex);
+    if (m_ordered_emitter_thread && m_ordered_emitter_thread->joinable()) {
+        std::shared_ptr<OrderedBuffer_t> prev_buffer;
+        {
+            std::lock_guard<std::mutex> lock(m_concurrency_mutex);
+            m_concurrent_aborting.store(true, std::memory_order_release);
+            prev_buffer = m_ordered_buffer;
+        }
+        m_concurrency_cv.notify_all();
+        if (prev_buffer) {
+            prev_buffer->abort();
+        }
+        if (m_ordered_emitter_thread->get_id() != std::this_thread::get_id()) {
+            m_ordered_emitter_thread->join();
+            m_ordered_emitter_thread.reset();
+        }
+    }
+
+    auto ordered_buffer = std::make_shared<OrderedBuffer_t>();
+    {
+        std::lock_guard<std::mutex> lock(m_concurrency_mutex);
+        m_concurrent_aborting.store(false, std::memory_order_release);
+        m_active_callee_calls = 0;
+        m_completed_emit_count = 0;
+        m_next_dispatch_seq = 0;
+        m_barrier_pending_seq = 0;
+        m_ordered_buffer = ordered_buffer;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_pending_slots_mutex);
+        m_pending_slots.clear();
+    }
+
+    m_ordered_emitter_thread = std::make_shared<std::thread>(
+        &CallActionDriverBase::_ordered_emitter_loop, this, ordered_buffer);
+}
+
+template <AsyncActionInputPortConcept InputPortType,
+          AsyncActionOutputPortConcept CalleeRequestPortType,
+          AsyncActionOutputPortConcept OutputPortType>
+void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
+    _stop_ordered_emitter_thread() noexcept
+{
+    std::lock_guard<std::mutex> lifecycle_lock(m_emitter_lifecycle_mutex);
+    const bool has_running_emitter =
+        (m_ordered_emitter_thread != nullptr && m_ordered_emitter_thread->joinable());
+    std::shared_ptr<OrderedBuffer_t> ordered_buffer;
+    {
+        std::lock_guard<std::mutex> lock(m_concurrency_mutex);
+        m_concurrent_aborting.store(true, std::memory_order_release);
+        ordered_buffer = m_ordered_buffer;
+    }
+    m_concurrency_cv.notify_all();
+    if (ordered_buffer) {
+        ordered_buffer->abort();
+    }
+    if (has_running_emitter && m_output_port) {
+        m_output_port->abort_waiting();
+    }
+    if (has_running_emitter) {
+        if (m_ordered_emitter_thread->get_id() != std::this_thread::get_id()) {
+            m_ordered_emitter_thread->join();
+            m_ordered_emitter_thread.reset();
+        }
+    }
+}
+
+template <AsyncActionInputPortConcept InputPortType,
+          AsyncActionOutputPortConcept CalleeRequestPortType,
+          AsyncActionOutputPortConcept OutputPortType>
+bool CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
+    _wait_for_barrier_emitted(uint64_t target_seq, bool require_zero_active)
+{
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(m_concurrency_mutex);
+            const bool done = m_concurrency_cv.wait_for(
+                lock,
+                std::chrono::milliseconds(50),
+                [this, target_seq, require_zero_active]() {
+                    if (m_concurrent_aborting.load(std::memory_order_acquire) || !rclcpp::ok()) {
+                        return true;
+                    }
+                    const bool seq_done = (m_completed_emit_count >= target_seq);
+                    const bool active_done = !require_zero_active || (m_active_callee_calls == 0);
+                    return seq_done && active_done;
+                });
+            if (m_concurrent_aborting.load(std::memory_order_acquire) || !rclcpp::ok()) {
+                return false;
+            }
+            if (done) {
+                return true;
+            }
+        }
+        if (m_callee_port) {
+            m_callee_port->check_in_flight_watchdogs(false);
+        }
+    }
+}
+
+template <AsyncActionInputPortConcept InputPortType,
+          AsyncActionOutputPortConcept CalleeRequestPortType,
+          AsyncActionOutputPortConcept OutputPortType>
+bool CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
+    _acquire_concurrency_permit()
+{
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(m_concurrency_mutex);
+            const bool ready = m_concurrency_cv.wait_for(
+                lock,
+                std::chrono::milliseconds(50),
+                [this]() {
+                    return m_concurrent_aborting.load(std::memory_order_acquire) || !rclcpp::ok() ||
+                           m_active_callee_calls < m_max_concurrent_calls;
+                });
+            if (m_concurrent_aborting.load(std::memory_order_acquire) || !rclcpp::ok()) {
+                return false;
+            }
+            if (ready) {
+                ++m_active_callee_calls;
+                return true;
+            }
+        }
+        if (m_callee_port) {
+            m_callee_port->check_in_flight_watchdogs(false);
+        }
+    }
+}
+
+template <AsyncActionInputPortConcept InputPortType,
+          AsyncActionOutputPortConcept CalleeRequestPortType,
+          AsyncActionOutputPortConcept OutputPortType>
+void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
+    _emit_callee_result_to_output(
+        std::shared_ptr<const typename CalleeTypes::RequestOutputActionResult_t> callee_result,
+        const typename CalleeTypes::RequestOutputRequest_t &delivery_request,
+        const typename CalleeTypes::Downstream_t &downstream)
+{
+    auto runtime_config = std::dynamic_pointer_cast<RuntimeConfig_t>(get_runtime_config());
+    auto policy = runtime_config->driver_output_enqueue_policy;
+    auto signal_code = delivery_request.get_control_signal_code();
+
+    // abnormal signal must be delivered reliably
+    typename OutputTypes::OutputRequest_t response_request;
+    if (signal_code != ControlSignalCode::Normal && signal_code != ControlSignalCode::Ping) {
+        policy.set_precondition(DeliveryPrecondition::NoPrecondition);
+        policy.set_drop_strategy(DropStrategy::NoDrop);
+        response_request.make_reliable();
+    }
+
+    if (m_output_port) {
+        auto ret = _internal_process_callee_result(&response_request, &policy, callee_result, delivery_request, downstream);
+        if (ret == 0) {
+            RDX_PERF_CTX_SCOPE("output");
+            auto sent = m_output_port->push_request(response_request, policy);
+            if (sent) {
+                RDX_INFO_DEV(this, __func__, false, "{}", "Sent output request to output port");
+            } else {
+                RDX_INFO_DEV(this, __func__, false, "{}", "Failed to send output request to output port");
+            }
+        } else {
+            RDX_INFO_DEV(this, __func__, false, "{}", "Failed to process callee result, skip sending");
+        }
+    }
+}
+
+template <AsyncActionInputPortConcept InputPortType,
+          AsyncActionOutputPortConcept CalleeRequestPortType,
+          AsyncActionOutputPortConcept OutputPortType>
+void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
+    _ordered_emitter_loop(std::shared_ptr<OrderedBuffer_t> ordered_buffer)
+{
+    RDX_PERF_NODE_SCOPE(this->get_name());
+    typename OrderedBuffer_t::Entry entry;
+    while (ordered_buffer->pop_next_ready(entry)) {
+        if (entry.succeeded && entry.item.has_value()) {
+            auto &item = *entry.item;
+#ifdef RDX_ENABLE_PERF_PROFILE
+            const auto _rdx_ds_name = item.downstream.get_downstream_spec().get_name();
+            RDX_PERF_CTX_SCOPE(_rdx_ds_name.c_str(), item.msg_uuid, item.task_id, item.frame_num, item.goal_uuid);
+            if (item.result_recv_ns > 0) {
+                int64_t wait_start_ns = item.sent_ack_ns > 0 ? item.sent_ack_ns : item.roundtrip_start_ns;
+                if (wait_start_ns <= 0 || wait_start_ns > item.result_recv_ns) {
+                    wait_start_ns = item.result_recv_ns;
+                }
+                ::redoxi_works::perf::PerfProfiler::record_event_with_meta(
+                    "callee_get_result", _rdx_ds_name.c_str(), wait_start_ns,
+                    item.result_recv_ns - wait_start_ns,
+                    item.msg_uuid, item.task_id, item.frame_num, item.goal_uuid, 0);
+            }
+#endif
+            if (item.wrapped_result.code == rclcpp_action::ResultCode::SUCCEEDED &&
+                item.wrapped_result.result) {
+                _emit_callee_result_to_output(item.wrapped_result.result, item.callee_request, item.downstream);
+            }
+#ifdef RDX_ENABLE_PERF_PROFILE
+            if (item.roundtrip_start_ns > 0) {
+                const int64_t _rdx_now_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+                const int64_t _rdx_dur_ns = _rdx_now_ns >= item.roundtrip_start_ns ? (_rdx_now_ns - item.roundtrip_start_ns) : 0;
+                ::redoxi_works::perf::PerfProfiler::record_event_with_meta(
+                    "callee_roundtrip_total", _rdx_ds_name.c_str(), item.roundtrip_start_ns, _rdx_dur_ns,
+                    item.msg_uuid, item.task_id, item.frame_num, item.goal_uuid, 0);
+            }
+#endif
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(m_concurrency_mutex);
+            if (m_active_callee_calls > 0) {
+                --m_active_callee_calls;
+            }
+            m_completed_emit_count = entry.seq + 1;
+        }
+        m_concurrency_cv.notify_all();
+    }
+}
 
 // inline CallActionDriverBase::CallActionDriverBase(const std::string &name, const rclcpp::NodeOptions &options)
 //     : OpenCloseNode(name, options)
@@ -341,14 +890,27 @@ int CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
     _start()
 {
     RDX_INFO_DEV(this, __func__, false, "Starting driver node, class={}", typeid(*this).name());
-    if (m_input_port) {
-        m_input_port->start();
+    // Ensure any previous emitter thread is stopped BEFORE starting ports so m_output_port
+    // is never left aborted after _start().
+    _stop_ordered_emitter_thread();
+    {
+        std::lock_guard<std::mutex> lock(m_concurrency_mutex);
+        m_concurrent_aborting.store(false, std::memory_order_release);
+    }
+    if (m_output_port) {
+        m_output_port->start();
     }
     if (m_callee_port) {
         m_callee_port->start();
     }
-    if (m_output_port) {
-        m_output_port->start();
+    if (m_max_concurrent_calls > 1) {
+        _start_ordered_emitter_thread();
+    } else {
+        std::lock_guard<std::mutex> lock(m_concurrency_mutex);
+        m_ordered_buffer.reset();
+    }
+    if (m_input_port) {
+        m_input_port->start();
     }
     RDX_INFO_DEV(this, __func__, false, "Driver node started, class={}", typeid(*this).name());
     return 0;
@@ -361,6 +923,7 @@ int CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
     _stop()
 {
     RDX_INFO_DEV(this, __func__, false, "Stopping driver node, class={}", typeid(*this).name());
+    _stop_ordered_emitter_thread();
     if (m_input_port) {
         m_input_port->stop();
     }
@@ -370,6 +933,16 @@ int CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
     if (m_output_port) {
         m_output_port->stop();
     }
+    {
+        std::lock_guard<std::mutex> lock(m_pending_slots_mutex);
+        m_pending_slots.clear();
+    }
+#ifdef RDX_ENABLE_PERF_PROFILE
+    {
+        std::lock_guard<std::mutex> lock(m_perf_callee_start_mutex);
+        m_perf_callee_start_ns.clear();
+    }
+#endif
     RDX_INFO_DEV(this, __func__, false, "Driver node stopped, class={}", typeid(*this).name());
     return 0;
 }
@@ -455,6 +1028,22 @@ int CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
     if (!config) {
         RDX_RAISE_ERROR("Invalid runtime config, expected type: {}", typeid(RuntimeConfig_t).name());
     }
+    if (config->max_concurrent_calls < 1) {
+        RDX_RAISE_ERROR("Invalid max_concurrent_calls={}, must be >= 1", config->max_concurrent_calls);
+    }
+    m_max_concurrent_calls = config->max_concurrent_calls;
+
+    if (m_max_concurrent_calls > 1 && m_callee_port) {
+        for (const auto &ds : m_callee_port->get_downstreams()) {
+            const int64_t ds_window = ds.get_downstream_spec().get_max_in_flight();
+            if (ds_window < m_max_concurrent_calls) {
+                RDX_LOG_WARN(this, __func__, false,
+                             "Callee downstream '{}' max_in_flight={} is smaller than max_concurrent_calls={}; "
+                             "effective concurrency will be capped by max_in_flight",
+                             ds.get_downstream_spec().get_name(), ds_window, m_max_concurrent_calls);
+            }
+        }
+    }
 
     if (m_callee_port) {
         m_callee_port->set_callback_on_deliver_to_downstream_finish(
@@ -518,11 +1107,39 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
         const typename CalleeTypes::RequestOutputPort_t::DeliveryRequest_t &delivery_request,
         const typename CalleeTypes::RequestOutputPort_t::Downstream_t &downstream)
 {
-    (void)delivery_request;
+    (void)target_data;
 #ifndef RDX_DISABLE_DEBUG
     auto msg_uuid = target_data.get_source_data_uuid();
     auto msg_uuid_str = boost::uuids::to_string(msg_uuid);
 #endif
+
+    if (m_max_concurrent_calls > 1) {
+        std::shared_ptr<ConcurrentDispatchSlot> slot;
+        {
+            std::lock_guard<std::mutex> lock(m_pending_slots_mutex);
+            auto it = m_pending_slots.find(delivery_request.get_source_data().get_uuid());
+            if (it != m_pending_slots.end()) {
+                slot = it->second.lock();
+                m_pending_slots.erase(it);
+            }
+        }
+
+        if (!send_result.goal_handle) {
+            RDX_INFO_DEV(this, __func__, false,
+                         "[msg_uuid={}] Failed to send concurrent callee request, tombstoning sequence",
+                         msg_uuid_str);
+            if (slot && !slot->resolved.exchange(true, std::memory_order_acq_rel)) {
+                if (slot->ordered_buffer) {
+                    slot->ordered_buffer->fail(slot->seq);
+                }
+            }
+        } else if (slot) {
+#ifdef RDX_ENABLE_PERF_PROFILE
+            slot->sent_ack_ns.store(::redoxi_works::perf::PerfProfiler::now_ns(), std::memory_order_release);
+#endif
+        }
+        return;
+    }
 
 #ifdef RDX_ENABLE_PERF_PROFILE
     RDX_PERF_NODE_SCOPE(this->get_name());
@@ -550,37 +1167,27 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
         if (goal_handle) {
             auto result = [&]() {
                 RDX_PERF_SCOPE("callee_get_result");
-                return downstream.get_action_client()->async_get_result(goal_handle).get();
-            }();
-
-            if (result.code == rclcpp_action::ResultCode::SUCCEEDED) {
-                RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Got request result, sending to output port", msg_uuid_str);
-                auto runtime_config = std::dynamic_pointer_cast<RuntimeConfig_t>(get_runtime_config());
-                auto policy = runtime_config->driver_output_enqueue_policy;
-                auto signal_code = delivery_request.get_control_signal_code();
-
-                // abnormal signal must be delivered reliably
-                typename OutputTypes::OutputRequest_t response_request;
-                if (signal_code != ControlSignalCode::Normal && signal_code != ControlSignalCode::Ping) {
-                    policy.set_precondition(DeliveryPrecondition::NoPrecondition);
-                    policy.set_drop_strategy(DropStrategy::NoDrop);
-                    response_request.make_reliable();
-                }
-
-                if (m_output_port) {
-                    auto ret = _internal_process_callee_result(&response_request, &policy, result.result, delivery_request, downstream);
-                    if (ret == 0) {
-                        RDX_PERF_CTX_SCOPE("output");
-                        auto sent = m_output_port->push_request(response_request, policy);
-                        if (sent) {
-                            RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Sent output request to output port", msg_uuid_str);
-                        } else {
-                            RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Failed to send output request to output port", msg_uuid_str);
-                        }
-                    } else {
-                        RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Failed to process callee result, skip sending", msg_uuid_str);
+                auto result_fut = send_result.result_future.valid()
+                                      ? send_result.result_future
+                                      : downstream.get_action_client()->async_get_result(goal_handle);
+                while (true) {
+                    if (m_concurrent_aborting.load(std::memory_order_acquire) || !rclcpp::ok()) {
+                        CalleeWrappedResult_t aborted{};
+                        aborted.code = rclcpp_action::ResultCode::ABORTED;
+                        return aborted;
+                    }
+                    if (result_fut.wait_for(std::chrono::milliseconds(50)) == std::future_status::ready) {
+                        return result_fut.get();
+                    }
+                    if (m_callee_port) {
+                        m_callee_port->check_in_flight_watchdogs(false);
                     }
                 }
+            }();
+
+            if (result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result) {
+                RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Got request result, sending to output port", msg_uuid_str);
+                _emit_callee_result_to_output(result.result, delivery_request, downstream);
             } else {
                 RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Failed to retrieve request result", msg_uuid_str);
             }

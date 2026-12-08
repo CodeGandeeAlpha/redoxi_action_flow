@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <redoxi_common_cpp/common_concepts.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
@@ -365,6 +366,23 @@ concept DownstreamSpecConcept = requires(T t)
         } -> std::same_as<FramePayloadPolicy>;
     {
         std::declval<T &>().set_frame_payload_policy(std::declval<FramePayloadPolicy>())
+        } -> std::same_as<void>;
+
+    //! Must have methods to get and set sliding-window max_in_flight
+    {
+        std::declval<const T &>().get_max_in_flight()
+        } -> std::same_as<int64_t>;
+    {
+        std::declval<T &>().set_max_in_flight(std::declval<int64_t>())
+        } -> std::same_as<void>;
+
+    //! Must have methods to get and set in-flight watchdog timeout
+    {
+        std::declval<const T &>().get_in_flight_watchdog_timeout()
+        } -> std::same_as<typename T::DeliveryPolicy_t::RetryPolicyType_t::DurationType_t>;
+    {
+        std::declval<T &>().set_in_flight_watchdog_timeout(
+            std::declval<typename T::DeliveryPolicy_t::RetryPolicyType_t::DurationType_t>())
         } -> std::same_as<void>;
 
     //! Must have method to get debug publish flag

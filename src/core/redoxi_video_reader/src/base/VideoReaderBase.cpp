@@ -16,6 +16,7 @@
 namespace redoxi_works::common_nodes::perf_detail
 {
 REDOXI_COMMON_NODES_PUBLIC void mark_step_active() noexcept;
+REDOXI_COMMON_NODES_PUBLIC void mark_step_active_at(int64_t start_ns) noexcept;
 } // namespace redoxi_works::common_nodes::perf_detail
 #endif
 
@@ -35,17 +36,29 @@ struct RedoxiVideoReaderImpl {
 
 RedoxiVideoReaderBase::~RedoxiVideoReaderBase() noexcept
 {
+    // Stop step thread while derived ports and impl are still alive.
+    _stop_step_thread();
+    try {
+        m_async_task_group.wait();
+    } catch (...) {
+    }
+
     // wait for all requests to be processed
     if (m_primary_output_port) {
         m_primary_output_port->wait_for_all_requests();
     }
 
     // stop ros time token
-    if (m_impl->m_ros_time_token) {
+    if (m_impl && m_impl->m_ros_time_token) {
         m_impl->m_ros_time_token->stop();
     }
+}
 
-    // step thread will be handled by base class
+void RedoxiVideoReaderBase::_on_before_stop_step_thread()
+{
+    if (m_primary_output_port) {
+        m_primary_output_port->abort_waiting();
+    }
 }
 
 int RedoxiVideoReaderBase::_open()
@@ -70,7 +83,7 @@ int RedoxiVideoReaderBase::_start()
     }
 
     //! start ros time token
-    {
+    if (m_impl && m_impl->m_ros_time_token) {
         auto interval = config->frame_interval;
         m_impl->m_ros_time_token->start(interval);
     }
@@ -89,7 +102,9 @@ int RedoxiVideoReaderBase::_stop()
     }
 
     //! stop ros time token
-    m_impl->m_ros_time_token->stop();
+    if (m_impl && m_impl->m_ros_time_token) {
+        m_impl->m_ros_time_token->stop();
+    }
 
     // state transition is handled by base class
     // step thread will be stopped by base class
@@ -338,7 +353,7 @@ void RedoxiVideoReaderBase::_step()
         }
 
 #ifdef RDX_ENABLE_PERF_PROFILE
-        ::redoxi_works::common_nodes::perf_detail::mark_step_active();
+        ::redoxi_works::common_nodes::perf_detail::mark_step_active_at(_rdx_read_start_ns);
 #endif
 
         std::optional<ControlSignalCode> control_signal_code = std::nullopt;
@@ -367,7 +382,8 @@ void RedoxiVideoReaderBase::_step()
 
         // get qos, controls how to retry and drop frames
         auto qos = runtime_config->frame_enqueue_policy;
-        if (control_signal_code == ControlSignalCode::Flush || control_signal_code == ControlSignalCode::Terminate) {
+        const auto req_signal_code = delivery_request.get_control_signal_code();
+        if (req_signal_code == ControlSignalCode::Flush || req_signal_code == ControlSignalCode::Terminate) {
             // end of video, flush or terminate signal must be sent reliably
             RDX_INFO_DEV(this, __func__, "{}", "end of video, flush or terminate signal must be sent reliably");
             qos.set_precondition(DeliveryPrecondition::NoPrecondition);
@@ -421,9 +437,14 @@ void RedoxiVideoReaderBase::_step()
         (void)success;
 #endif
 
-        // FIXME: debug only
-        // wait for all requests to be processed, not necessary
-        {
+        // Only drain synchronously on terminal control signals, end-of-video, or explicit debug sync mode.
+        const auto effective_signal_code = delivery_request.get_control_signal_code();
+        const bool should_drain =
+            effective_signal_code == ControlSignalCode::Flush ||
+            effective_signal_code == ControlSignalCode::Terminate ||
+            ret_read_frame == ReadFrameResult::END_OF_VIDEO ||
+            runtime_config->sync_after_each_frame;
+        if (should_drain) {
             RDX_PERF_SCOPE("video_wait_for_all_requests");
             m_primary_output_port->wait_for_all_requests();
         }

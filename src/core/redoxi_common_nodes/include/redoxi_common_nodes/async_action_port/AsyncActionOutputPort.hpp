@@ -1,19 +1,27 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <concepts>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <future>
+#include <limits>
+#include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
-#include <redoxi_common_cpp/async_processor/SingleBufferExecNode.hpp>
 #include <redoxi_common_cpp/image_proc/frame_payload_utils.hpp>
 #include <redoxi_common_cpp/ros_utils/SyncActionSender.hpp>
 
@@ -47,11 +55,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
     virtual ~AsyncActionOutputPort() noexcept
     {
-        // must finish all tasks
-        if (m_delivery_graph != nullptr) {
-            m_delivery_graph->wait_for_all();
-        }
-        m_task_group.wait();
+        // Wake any blocked window/backoff/enqueue waits before stopping and joining the delivery worker
+        abort_waiting();
+        _stop_delivery_worker();
     }
 
     using MasterSpec_t = TSpec; // master specification of this port
@@ -77,7 +83,38 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
     // synchronous action sender
     using SyncActionSender_t = SyncActionSender<ActionType_t, TimeUnit_t>;
+    using ActionClient_t = rclcpp_action::Client<ActionType_t>;
+    using GoalHandle_t = typename ActionClient_t::GoalHandle;
+    using WrappedResult_t = typename GoalHandle_t::WrappedResult;
+    using ResultFuture_t = std::shared_future<WrappedResult_t>;
+    using ResultPromise_t = std::promise<WrappedResult_t>;
+    using ResultCallback_t = decltype(std::declval<typename DeliveryRequest_t::SendGoalOptions_t>().result_callback);
 
+  private:
+    struct InFlightEntry {
+        uint64_t entry_id{0};
+        std::atomic<bool> completed{false};
+        std::chrono::steady_clock::time_point sent_at{std::chrono::steady_clock::now()};
+        typename GoalHandle_t::SharedPtr goal_handle;
+        std::shared_ptr<ResultPromise_t> result_promise;
+        ResultCallback_t user_result_callback;
+    };
+
+    struct DownstreamWindowState {
+        int64_t max_in_flight{4};
+        TimeUnit_t watchdog_timeout{std::chrono::duration_cast<TimeUnit_t>(std::chrono::seconds(10))};
+        int64_t in_flight{0};
+        std::vector<std::shared_ptr<InFlightEntry>> active_entries;
+    };
+
+    struct WindowControlBlock {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::vector<std::shared_ptr<DownstreamWindowState>> windows;
+        std::atomic<bool> stopping{false};
+    };
+
+  public:
     // returned by sync action sender
     using SendResult_t = typename SyncActionSender_t::SendResult_t;
     using SendTimeoutCallback_t = typename SyncActionSender_t::WaitTimeoutCallback_t;
@@ -103,9 +140,6 @@ class AsyncActionOutputPort : public IStartStopProtocol
         DeliveryResultCode result_code{DeliveryResultCode::NotTried};
     };
 
-  protected:
-    using DeliveryTaskNode_t = async_processor::SingleBufferExecNode<DeliveryTask_t>;
-
   public:
     //! Try to push a request to the port
     //! @return true if success, otherwise false
@@ -119,8 +153,8 @@ class AsyncActionOutputPort : public IStartStopProtocol
             return false;
         }
 
-        if (_is_shutting_down()) {
-            RDX_LOG_WARN(m_node_logger, __func__, true, "[{}] node is shutting down, cannot push request", __func__);
+        if (_is_aborting_or_shutting_down()) {
+            RDX_LOG_WARN(m_node_logger, __func__, true, "[{}] node is shutting down or port stopping, cannot push request", __func__);
             return false;
         }
 
@@ -136,9 +170,14 @@ class AsyncActionOutputPort : public IStartStopProtocol
                     RDX_RAISE_ERROR("[{}] no client for downstream '{}', did you init the downstream?", __func__, ds.get_downstream_spec().get_action_name());
                 }
 
-                // wait for action server to be online
-                if (!client->wait_for_action_server()) {
-                    RDX_RAISE_ERROR("[{}] failed to connect to downstream '{}'", __func__, ds.get_downstream_spec().get_action_name());
+                // wait for action server to be online in interruptible slices
+                while (!client->wait_for_action_server(std::chrono::milliseconds(50))) {
+                    if (_is_aborting_or_shutting_down()) {
+                        RDX_LOG_WARN(m_node_logger, __func__, false,
+                                     "Aborted waiting for downstream '{}' to come online",
+                                     ds.get_downstream_spec().get_action_name());
+                        return false;
+                    }
                 }
             }
             m_checked_downstreams_online = true;
@@ -146,7 +185,16 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
         DeliveryTask_t task;
         _create_frame_delivery_task(request, task);
-        return m_delivery_task_node->put_data(task);
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            if (!m_worker_running || m_worker_stop_requested || _is_aborting_or_shutting_down() ||
+                m_delivery_queue.size() >= m_delivery_queue_capacity) {
+                return false;
+            }
+            m_delivery_queue.push_back(std::move(task));
+        }
+        m_queue_not_empty_cv.notify_one();
+        return true;
     }
 
     //! Try to push a request to the port with a specific delivery policy
@@ -185,32 +233,48 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
         bool success = false;
         if (drop_frame_strategy == DropStrategy::NoDrop) {
-            // Keep trying until success if no drop strategy
-            int attempt = 0;
-            while (!try_push_request(request) && !_is_shutting_down()) {
+            // Event-driven wait until enqueue succeeds or port aborts/stops
+            int64_t attempt = 0;
+            while (!_is_aborting_or_shutting_down() && m_status == NodeStatusCode::STARTED) {
+                if (try_push_request(request)) {
+                    success = true;
+                    break;
+                }
+                if (_is_aborting_or_shutting_down() || m_status != NodeStatusCode::STARTED) {
+                    break;
+                }
                 attempt++;
                 RDX_INFO_DEV(m_node_logger, __func__, false,
-                             "[msg_uuid={}] enqueue attempt {}/inf failed, retrying...",
+                             "[msg_uuid={}] enqueue attempt {}/inf failed, waiting for slot...",
                              msg_uuid_str, attempt);
-                std::this_thread::sleep_for(interval_between_attempts);
+                std::unique_lock<std::mutex> lock(m_queue_mutex);
+                m_queue_not_full_cv.wait_for(lock, std::chrono::milliseconds(50), [this]() {
+                    return m_delivery_queue.size() < m_delivery_queue_capacity ||
+                           m_worker_stop_requested ||
+                           !m_worker_running ||
+                           _is_aborting_or_shutting_down() ||
+                           m_status != NodeStatusCode::STARTED;
+                });
+                if (m_worker_stop_requested || !m_worker_running) {
+                    break;
+                }
             }
 #ifdef RDX_ENABLE_PERF_PROFILE
-            _rdx_enqueue_attempts = static_cast<int64_t>(attempt + 1);
+            _rdx_enqueue_attempts = attempt + 1;
 #endif
-            if (!_is_shutting_down()) {
+            (void)attempt;
+            if (success) {
                 RDX_INFO_DEV(m_node_logger, __func__, false,
                              "[msg_uuid={}] succeeded after {} enqueue attempts",
                              msg_uuid_str, attempt + 1);
-                success = true;
             } else {
                 RDX_INFO_DEV(m_node_logger, __func__, false,
-                             "[msg_uuid={}] failed to push request, node is shutting down",
+                             "[msg_uuid={}] failed to push request, port stopping or node shutting down",
                              msg_uuid_str);
-                success = false;
             }
         } else if (drop_frame_strategy == DropStrategy::DropAsNeeded) {
             // Try up to max attempts if dropping is allowed
-            for (int attempt = 0; attempt < max_attempts && !_is_shutting_down(); ++attempt) {
+            for (int64_t attempt = 0; attempt < max_attempts && !_is_aborting_or_shutting_down() && m_status == NodeStatusCode::STARTED; ++attempt) {
 #ifdef RDX_ENABLE_PERF_PROFILE
                 _rdx_enqueue_attempts = static_cast<int64_t>(attempt + 1);
 #endif
@@ -224,8 +288,20 @@ class AsyncActionOutputPort : public IStartStopProtocol
                                  msg_uuid_str, attempt + 1);
                     break;
                 }
-                // wait for next attempt
-                std::this_thread::sleep_for(interval_between_attempts);
+                if (attempt + 1 < max_attempts && interval_between_attempts > TimeUnit_t::zero() &&
+                    !_is_aborting_or_shutting_down() && m_status == NodeStatusCode::STARTED) {
+                    std::unique_lock<std::mutex> lock(m_queue_mutex);
+                    m_queue_not_full_cv.wait_for(lock, interval_between_attempts, [this]() {
+                        return m_delivery_queue.size() < m_delivery_queue_capacity ||
+                               m_worker_stop_requested ||
+                               !m_worker_running ||
+                               _is_aborting_or_shutting_down() ||
+                               m_status != NodeStatusCode::STARTED;
+                    });
+                    if (m_worker_stop_requested || !m_worker_running) {
+                        break;
+                    }
+                }
             }
         } else if (drop_frame_strategy == DropStrategy::DontCare) {
             // just try once, regardless of success or failure
@@ -246,13 +322,76 @@ class AsyncActionOutputPort : public IStartStopProtocol
         return success;
     }
 
-    // wait for all requests to be processed
+    /**
+     * @brief Block until all queued and in-progress delivery tasks on this port have completed.
+     * @details If abort_waiting() was invoked, queued tasks are discarded immediately and this
+     *          method returns as soon as any currently executing delivery finishes unwinding.
+     */
     void wait_for_all_requests()
     {
-        if (m_delivery_graph != nullptr) {
-            m_delivery_graph->wait_for_all();
+        std::unique_lock<std::mutex> lock(m_queue_mutex);
+        if (m_worker_running && std::this_thread::get_id() == m_delivery_worker_id) {
+            return;
         }
-        m_task_group.wait();
+        m_queue_drained_cv.wait(lock, [this]() {
+            return (m_delivery_queue.empty() && !m_task_in_progress) ||
+                   (!m_worker_running && !m_task_in_progress);
+        });
+    }
+
+    /**
+     * @brief Abort all blocked sliding-window, backoff, and enqueue waits on this output port.
+     * @details Marks the port as stopping, clears pending queued tasks, and wakes every condition
+     *          variable so blocked NoDrop sends, push_request(), and wait_for_all_requests() calls
+     *          return promptly during node deactivation, shutdown, or destruction. Safe to call
+     *          multiple times from any thread. Subsequent start() clears the stopping flag so
+     *          stop->start reuse works cleanly.
+     */
+    void abort_waiting()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_window_state->mutex);
+            m_window_state->stopping.store(true, std::memory_order_release);
+        }
+        m_window_state->cv.notify_all();
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            m_delivery_queue.clear();
+        }
+        m_queue_not_empty_cv.notify_all();
+        m_queue_not_full_cv.notify_all();
+        m_queue_drained_cv.notify_all();
+    }
+
+    /**
+     * @brief Get the current in-flight goal count for a downstream channel.
+     * @param downstream_index Zero-based index into get_downstreams().
+     * @return Number of currently active in-flight goals, or 0 if index is out of range.
+     */
+    int64_t get_in_flight_count(size_t downstream_index) const
+    {
+        std::lock_guard<std::mutex> lock(m_window_state->mutex);
+        if (downstream_index >= m_window_state->windows.size() || !m_window_state->windows[downstream_index]) {
+            return 0;
+        }
+        return m_window_state->windows[downstream_index]->in_flight;
+    }
+
+    /**
+     * @brief Sweep all configured downstreams and reclaim expired in-flight entries via the watchdog.
+     * @param require_saturated If true, only sweep downstreams whose window is currently saturated
+     *                          (in_flight >= max_in_flight). If false, sweep any downstream with
+     *                          expired entries and a positive watchdog timeout.
+     * @return Number of expired in-flight entries reclaimed.
+     */
+    size_t check_in_flight_watchdogs(bool require_saturated = false)
+    {
+        std::vector<size_t> all_indices;
+        all_indices.reserve(m_downstreams.size());
+        for (size_t i = 0; i < m_downstreams.size(); ++i) {
+            all_indices.push_back(i);
+        }
+        return _reclaim_expired_entries_for_indices(all_indices, require_saturated);
     }
 
     // get all downstreams
@@ -271,6 +410,17 @@ class AsyncActionOutputPort : public IStartStopProtocol
     {
         // state must be BEFORE_INIT
         RDX_ASSERT_CHECK_TRUE(m_status == NodeStatusCode::BEFORE_INIT, "[{}] state must be BEFORE_INIT", __func__);
+        if (init_config == nullptr) {
+            RDX_RAISE_ERROR("[{}] init_config must not be nullptr", __func__);
+        }
+
+        // Validate downstream sliding-window parameters before creating resources
+        for (const auto &spec : init_config->get_downstream_specs()) {
+            if (spec.get_max_in_flight() <= 0) {
+                RDX_RAISE_ERROR("[{}] Invalid max_in_flight={} for downstream '{}' (must be > 0)",
+                                __func__, spec.get_max_in_flight(), spec.get_name());
+            }
+        }
 
         // assign init config
         m_init_config = init_config;
@@ -290,6 +440,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 RDX_RAISE_ERROR("[{}] failed to connect to downstreams", __func__);
             }
         }
+
+        // initialize per-downstream sliding-window tracking state
+        _init_downstream_windows();
 
         // cache downstream frame payload policies
         _refresh_downstream_payload_policies();
@@ -335,6 +488,12 @@ class AsyncActionOutputPort : public IStartStopProtocol
             return 0;
         }
 
+        // clear stopping flag so stop->start reuse remains operational
+        {
+            std::lock_guard<std::mutex> lock(m_window_state->mutex);
+            m_window_state->stopping.store(false, std::memory_order_release);
+        }
+
         // custom start logic
         {
             auto ret = _start();
@@ -342,6 +501,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 RDX_RAISE_ERROR("[{}] failed to start the port", __func__);
             }
         }
+
+        // spawn per-port dedicated delivery worker thread
+        _start_delivery_worker();
 
         // state transition: STOPPED -> STARTED
         _set_status_code(NodeStatusCode::STARTED);
@@ -360,13 +522,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
         if (m_status == NodeStatusCode::STOPPED) {
             return 0;
         }
-        // wait for all downstreams to finish
-        if (m_delivery_graph != nullptr) {
-            m_delivery_graph->wait_for_all();
-        }
 
-        // have any task running?
-        m_task_group.wait();
+        // drain remaining tasks (or exit immediately if abort_waiting() was called) and join worker
+        _stop_delivery_worker();
 
         // custom stop logic
         {
@@ -448,74 +606,18 @@ class AsyncActionOutputPort : public IStartStopProtocol
     }
 
   protected:
-    //! Create the task delivery graph
+    //! Configure the per-port bounded FIFO delivery queue (worker thread is spawned in start())
     //! @return 0 if success, otherwise return error code
     virtual int _create_task_delivery_graph()
     {
-        constexpr auto PRINT_THREAD_ID = false;
-
-        // create graph and node
-        RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Creating graph ...");
-        m_delivery_graph = std::make_shared<tbb::flow::graph>();
-        auto &g = *m_delivery_graph;
-
-        RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Creating frame delivery node ...");
-        m_delivery_task_node = std::make_shared<
-            async_processor::SingleBufferExecNode<DeliveryTask_t>>(g);
-        auto &node = *m_delivery_task_node;
-        {
-            auto is_built = node.is_built();
-            RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "Frame delivery node is built: {}", is_built ? "true" : "false");
-        }
-
-        // set node params
-        RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Setting node params ...");
-        auto buffer_size = m_init_config->get_num_buffer_requests();
-        node.set_input_data_buffer_size(buffer_size);
-        node.set_preserve_order(m_init_config->get_preserve_request_order());
-
-        // sync mode, all functions are executed in the graph
-        RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Setting node to sync mode ...");
-        node.set_use_async_callback(false);
-        using DeliveryTaskNode_t = async_processor::SingleBufferExecNode<DeliveryTask_t>;
-        using WorkInput_t = typename DeliveryTaskNode_t::InputWithTokens_t;
-        using WorkOutput_t = typename DeliveryTaskNode_t::OutputWithTokens_t;
-
-        // setup work function, nothing to do because during work function
-        // frames are out of order
-        RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Setting work function ...");
-        node.set_work_function(
-            [this](const WorkInput_t &input, WorkOutput_t &output) -> int {
-                RDX_PERF_NODE_SCOPE(this->_perf_node_name());
-                // copy input to output
-                auto &out_payload = std::get<0>(output);
-                const auto &in_payload = std::get<0>(input);
-                auto ret = this->_do_task_delivery_preprocess(in_payload, out_payload);
-                if (ret != 0) {
-                    RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID, "Failed to preprocess data, error code: {}", ret);
-                }
-
-                return ret;
-            });
-
-        // output callback
-        // send frame to downstreams
-        RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Setting output callback ...");
-        node.set_output_callback(
-            [this](const WorkOutput_t &output) -> int {
-                RDX_PERF_NODE_SCOPE(this->_perf_node_name());
-                auto &out_payload = std::get<0>(output);
-                auto result = this->_do_task_delivery_main(out_payload);
-                if (result.result_code != DeliveryResultCode::Success) {
-                    RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID, "Failed to deliver data, error code: {}", (int)result.result_code);
-                }
-                return static_cast<int>(result.result_code);
-            });
-
-        // build the node
-        RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Building frame delivery node ...");
-        node.build();
-
+        const int64_t raw_buffer_size = static_cast<int64_t>(m_init_config->get_num_buffer_requests());
+        std::lock_guard<std::mutex> lock(m_queue_mutex);
+        m_delivery_queue_capacity = raw_buffer_size > 0 ? static_cast<size_t>(raw_buffer_size) : 1;
+        m_delivery_queue.clear();
+        m_worker_running = false;
+        m_worker_stop_requested = false;
+        m_task_in_progress = false;
+        m_delivery_worker_id = std::thread::id{};
         return 0;
     }
 
@@ -1019,68 +1121,59 @@ class AsyncActionOutputPort : public IStartStopProtocol
         RDX_LOG_DEBUG(m_node_logger, __func__, "[msg_uuid={}] received delivery task",
                       boost::uuids::to_string(task.get_request().get_source_data().get_uuid()));
 
-        // default precondition is any downstream ready
+        // default precondition is configured fallback delivery precondition
         auto request_precondition = m_init_config->get_fallback_delivery_precondition();
 
         // get the request's delivery policy, if any
         auto request_delivery_policy = task.get_request().get_delivery_policy();
-        if (request_delivery_policy) {
-            // use the request's delivery policy if it is set
+        if (request_delivery_policy &&
+            request_delivery_policy->get_precondition() != DeliveryPrecondition::DontCare) {
             request_precondition = request_delivery_policy->get_precondition();
         }
 
-        // check if precondition is satisfied
+        // resolve effective drop policy across downstreams
+        bool any_no_drop = false;
+        bool all_no_drop = !m_downstreams.empty();
+        for (const auto &ds : m_downstreams) {
+            const bool ds_no_drop =
+                (_resolve_effective_drop_strategy(ds, request_delivery_policy) == DropStrategy::NoDrop);
+            any_no_drop |= ds_no_drop;
+            all_no_drop &= ds_no_drop;
+        }
+        if (request_delivery_policy && request_delivery_policy->get_drop_strategy() == DropStrategy::NoDrop) {
+            any_no_drop = true;
+            if (!m_downstreams.empty()) {
+                all_no_drop = true;
+            }
+        }
+
+        // evaluate preconditions and local droppable window availability without sending Ping RPCs
         bool precondition_satisfied = false;
-        if (request_precondition == DeliveryPrecondition::DontCare || request_precondition == DeliveryPrecondition::NoPrecondition) {
-            RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID, "{}",
-                         "Precondition is set to dont care or no precondition, proceed with delivery");
-            // if precondition is dont care or no precondition, it is regarded as satisfied
-            precondition_satisfied = true;
-        } else if (request_precondition == DeliveryPrecondition::AnyDownstreamReady || request_precondition == DeliveryPrecondition::AllDownstreamsReady) {
-            // test for precondition: any downstream ready or all downstreams ready
-
-            // FIXME: for no_drop strategy, we should continue to test precondition until it is satisfied
-            // currently you have to disable the precondition for no_drop strategy is work correctly
-
-            // count the number of downstreams that are ready, apply precondition
-            size_t num_downstream_ready = 0;
-            for (auto &ds : m_downstreams) {
-                bool ds_ready = false;
-                RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID,
-                             "Testing precondition for downstream {}", ds.get_downstream_spec().get_name());
-
-                // when testing precondition, we use the downstream's delivery policy
-                auto &ds_policy = ds.get_downstream_spec().get_delivery_policy();
-
-                // check if downstream is ready
-                auto &retry_policy = ds_policy.get_retry_policy();
-                auto fallback_wait_time = retry_policy.get_fallback_wait_time_retry_response();
-                auto ping_wait_time = retry_policy.get_wait_time_retry_response().value_or(fallback_wait_time);
-                ds_ready = _ping(ds, ping_wait_time);
-
-                RDX_INFO_DEV(m_node_logger, __func__,
-                             "Downstream readiness is: {}", ds_ready ? "READY" : "NOT READY");
-
-                // count the number of downstreams that are ready
-                num_downstream_ready += ds_ready ? 1 : 0;
-
-                // if any downstream is ready, break
-                if (request_precondition == DeliveryPrecondition::AnyDownstreamReady) {
-                    if (num_downstream_ready > 0) {
-                        precondition_satisfied = true;
-                        break;
-                    }
-                } else if (request_precondition == DeliveryPrecondition::AllDownstreamsReady) {
-                    if (num_downstream_ready == m_downstreams.size()) {
-                        precondition_satisfied = true;
-                        break;
-                    }
-                }
+        if (request_precondition == DeliveryPrecondition::AnyDownstreamReady ||
+            request_precondition == DeliveryPrecondition::AllDownstreamsReady) {
+            RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID,
+                         "Evaluating local sliding-window precondition (no Ping), wait={}",
+                         any_no_drop ? "true" : "false");
+            precondition_satisfied = _wait_or_check_precondition(request_precondition, any_no_drop);
+        } else if (request_precondition == DeliveryPrecondition::DontCare ||
+                   request_precondition == DeliveryPrecondition::NoPrecondition) {
+            if (!m_downstreams.empty() && !any_no_drop) {
+                // Every downstream is droppable: drop locally BEFORE target-data construction if all windows are full
+                precondition_satisfied =
+                    _wait_or_check_precondition(DeliveryPrecondition::AnyDownstreamReady, false);
+            } else if (m_downstreams.size() == 1 && all_no_drop) {
+                // Single NoDrop downstream: wait locally before building target data so abort avoids wasted copies
+                precondition_satisfied =
+                    _wait_or_check_precondition(DeliveryPrecondition::AllDownstreamsReady, true);
+            } else {
+                RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID, "{}",
+                             "Precondition is set to dont care or no precondition, proceed with delivery");
+                precondition_satisfied = !_is_aborting_or_shutting_down();
             }
         }
 
         if (!precondition_satisfied) {
-            RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Precondition is not satisfied");
+            RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Precondition is not satisfied or dropped locally");
             return DeliveryResult_t{DeliveryResultCode::NotTried};
         }
 
@@ -1204,7 +1297,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
         return result;
     }
 
-    //! delivery data to downstream, with retry logic
+    //! delivery data to downstream, with sliding-window pacing and exponential backoff on overflow REJECT
     //! allow target_data to change during the process, based on different retries
     virtual int
         _deliver_data_with_retry(SendResult_t *output_result,
@@ -1214,25 +1307,25 @@ class AsyncActionOutputPort : public IStartStopProtocol
                                  const DeliveryPolicy_t *prefer_delivery_policy = nullptr)
     {
         //! Set up retry strategy
-        int attempts = 0;
+        int64_t attempts = 0;
+        int64_t consecutive_rejects = 0;
         RDX_LOG_DEBUG(m_node_logger, __func__, "[msg_uuid={}] Delivering data to downstream {}",
                       boost::uuids::to_string(target_data.get_source_data_uuid()),
                       ds.get_downstream_spec().get_name());
 
         //! use the preferred delivery policy if provided, otherwise use the downstream's delivery policy
-        const DeliveryPolicy_t *delivery_policy = nullptr;
-        if (prefer_delivery_policy != nullptr) {
-            delivery_policy = prefer_delivery_policy;
-        } else {
-            delivery_policy = &ds.get_downstream_spec().get_delivery_policy();
-        }
+        const DeliveryPolicy_t &ds_policy = ds.get_downstream_spec().get_delivery_policy();
+        const DeliveryPolicy_t *delivery_policy =
+            (prefer_delivery_policy != nullptr) ? prefer_delivery_policy : &ds_policy;
         const auto &retry_policy = delivery_policy->get_retry_policy();
 
-        // get the retry parameters
-        bool no_drop = delivery_policy->get_drop_strategy() == DropStrategy::NoDrop;
-        auto max_attempts = retry_policy.get_number_of_retry(true).value() + 1; // +1 for the first attempt
-        auto timeout_each_attempt = retry_policy.get_wait_time_retry_response(true).value();
-        auto interval_between_attempts = retry_policy.get_wait_time_between_retry(true).value();
+        // get the effective drop strategy and retry parameters
+        const DropStrategy effective_drop = _resolve_effective_drop_strategy(ds, prefer_delivery_policy);
+        const bool no_drop = (effective_drop == DropStrategy::NoDrop);
+        const auto max_attempts = retry_policy.get_number_of_retry(true).value() + 1; // +1 for the first attempt
+        const auto timeout_each_attempt = retry_policy.get_wait_time_retry_response(true).value();
+        const auto interval_between_attempts = retry_policy.get_wait_time_between_retry(true).value();
+        const auto ds_idx = _find_downstream_index(ds);
 #ifndef RDX_DISABLE_DEBUG
         auto msg_uuid = target_data.get_source_data_uuid();
 #endif
@@ -1243,7 +1336,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
                      ds.get_downstream_spec().get_name(), max_attempts,
                      timeout_each_attempt.count(), interval_between_attempts.count());
 
-        // in case of timeout, we will wait again until we get a definite response
+        // in case of timeout, wait again until we get a definite response or port aborts/shuts down
         SendTimeoutCallback_t timeout_callback =
 #ifndef RDX_DISABLE_DEBUG
             [this, msg_uuid, &ds](const typename SyncActionSender_t::Goal_t &goal,
@@ -1257,7 +1350,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 (void)client;
                 (void)time_waited;
                 (void)goal_handle_future;
-                if (!_is_shutting_down()) {
+                if (!_is_aborting_or_shutting_down()) {
                     RDX_INFO_DEV(m_node_logger, __func__,
                                  "[msg_uuid={}] Timeout after waiting for {} {} for downstream {}, do it again",
                                  boost::uuids::to_string(msg_uuid), time_waited.count(),
@@ -1265,120 +1358,151 @@ class AsyncActionOutputPort : public IStartStopProtocol
                     return ActionAfterTimeout::WaitAgain;
                 } else {
                     RDX_INFO_DEV(m_node_logger, __func__,
-                                 "[msg_uuid={}] Timeout after waiting for {} {} for downstream {}, ros2 is shutting down, do nothing",
+                                 "[msg_uuid={}] Timeout after waiting for {} {} for downstream {}, port stopping or ros2 shutting down, do nothing",
                                  boost::uuids::to_string(msg_uuid), time_waited.count(),
                                  _get_time_unit_name<TimeUnit_t>(), ds.get_downstream_spec().get_name());
                     return ActionAfterTimeout::NoAction;
                 }
             };
 
-        // FIXME: for no_drop and shared memory delivery, it will have problem,
-        // where the frame is still being sent when timeout is triggered.
-        // There is no easy solution, because even if the frame is sent, the shared memory can still timeout before the message reaches downstream
-        // currently a workaround is to set shared memory timeout to inf, and handle it in the last node.
-        // TODO: find a better solution, consider using builtin shared memory (in fastDDS or cycloneDDS)
         while (attempts < max_attempts || no_drop) {
-            if (_is_shutting_down()) {
-                // system is shutting down, get out
+            if (_is_aborting_or_shutting_down()) {
                 return -1;
             }
 
+#ifndef RDX_DISABLE_DEBUG
             {
                 RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] _is_shutting_down()={}", boost::uuids::to_string(msg_uuid), _is_shutting_down());
                 RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] rclcpp::ok()={}", boost::uuids::to_string(msg_uuid), rclcpp::ok());
-                RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] parent node state={}", boost::uuids::to_string(msg_uuid), m_parent_lifecycle_node->get_current_state().id());
+                if (m_parent_lifecycle_node != nullptr) {
+                    RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] parent node state={}",
+                                 boost::uuids::to_string(msg_uuid), m_parent_lifecycle_node->get_current_state().id());
+                }
+            }
+#endif
+
+            // Acquire a per-downstream sliding-window slot before sending
+            std::shared_ptr<DownstreamWindowState> window;
+            std::shared_ptr<InFlightEntry> entry;
+            ResultFuture_t entry_result_future;
+            typename DeliveryRequest_t::SendGoalOptions_t wrapped_options = request.send_goal_options;
+            if (ds_idx.has_value() && *ds_idx < m_window_state->windows.size()) {
+                window = m_window_state->windows[*ds_idx];
+                entry = _acquire_window_slot(
+                    *ds_idx, no_drop, request.send_goal_options.result_callback, entry_result_future);
+                if (!entry) {
+                    // Aborted/shutting down or locally dropped under DropAsNeeded/DontCare
+                    return -1;
+                }
+                auto window_cb = m_window_state;
+                wrapped_options.result_callback =
+                    [window_cb, window, entry](const WrappedResult_t &wrapped_result) {
+                        AsyncActionOutputPort::_complete_in_flight_entry(
+                            window_cb, window, entry, &wrapped_result, true);
+                    };
             }
 
-            // for no_drop, we need to keep trying until the frame is delivered (return in the loop)
             //! Publish the frame to the debug topic
             RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Publishing frame to debug topic", boost::uuids::to_string(msg_uuid));
             _debug_publish_sending_to_downstream(nullptr, &target_data, ds, attempts + 1, max_attempts);
 
-            //! Send the frame to the downstream
+            //! Send the frame to the downstream with finite interruptible response timeout
             RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Sending frame to downstream {} (attempt {}/{}, no_drop={})",
                          boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name(),
                          attempts + 1, max_attempts, no_drop ? "true" : "false");
 
-            SendResult_t result;
-            if (timeout_each_attempt < DefaultTimeUnit_t::zero()) {
-                // wait indefinitely, until we get a definite response
-                result = _send_data_to_downstream(target_data, ds,
-                                                  SyncActionSender_t::InfiniteWaitTime,
-                                                  request.send_goal_options,
-                                                  timeout_callback);
-            } else {
-                // wait for a certain amount of time, do it again and again until we get a definite response
-                result = _send_data_to_downstream(target_data, ds,
-                                                  timeout_each_attempt, request.send_goal_options,
-                                                  timeout_callback);
+            TimeUnit_t send_timeout = timeout_each_attempt;
+            if (send_timeout <= TimeUnit_t::zero()) {
+                send_timeout = std::chrono::duration_cast<TimeUnit_t>(std::chrono::milliseconds(100));
+                if (send_timeout <= TimeUnit_t::zero()) {
+                    send_timeout = TimeUnit_t(1);
+                }
             }
 
+            SendResult_t result;
+            try {
+                result = _send_data_to_downstream(target_data, ds, send_timeout, wrapped_options, timeout_callback);
+            } catch (...) {
+                if (entry) {
+                    _complete_in_flight_entry(m_window_state, window, entry, nullptr, false);
+                }
+                throw;
+            }
+
+            if (result.goal_handle_future.valid() &&
+                result.response_code.has_value() &&
+                *result.response_code == ActionDownstreamResponse::ACCEPTED) {
+                result.result_future = entry_result_future;
+                if (entry && !entry->completed.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lock(m_window_state->mutex);
+                    if (!entry->completed.load(std::memory_order_acquire)) {
+                        entry->goal_handle = result.goal_handle;
+                    }
+                }
+                if (output_result != nullptr) {
+                    *output_result = result;
+                }
+                RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Frame accepted by downstream {}",
+                             boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
+                _debug_publish_sent_to_downstream(nullptr, &target_data, ds, attempts + 1, max_attempts);
+                return 0; // Success
+            }
+
+            // Release the reserved window slot idempotently on REJECTED, send failure, or abort
+            if (entry) {
+                _complete_in_flight_entry(m_window_state, window, entry, nullptr, false);
+            }
             if (output_result != nullptr) {
                 *output_result = result;
+            }
+
+            if (_is_aborting_or_shutting_down()) {
+                return -1;
             }
 
             if (!result.goal_handle_future.valid()) {
                 RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Not sending frame to downstream {}, goal handle future is invalid",
                              boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
-            } else {
-                bool wait_indefinitely = timeout_each_attempt < DefaultTimeUnit_t::zero();
-
-                if (result.response_code.has_value()) {
-                    // it has a response code, check it
-                    switch (*result.response_code) {
-                        case ActionDownstreamResponse::ACCEPTED:
-                            RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Frame accepted by downstream {}",
-                                         boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
-
-                            //! Publish the frame sent message
-                            _debug_publish_sent_to_downstream(nullptr, &target_data, ds, attempts + 1, max_attempts);
-
-                            return 0; // Success
-                        case ActionDownstreamResponse::REJECTED:
-                            RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Frame rejected by downstream {}",
-                                         boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
-                            break;
-                        case ActionDownstreamResponse::TIMEOUT:
-                            // RDX_INFO_DEV(m_parent_node, __func__, PRINT_THREAD_ID, "[msg_uuid={}] Timeout while sending frame to downstream {}",
-                            //              boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
-                            // should not resend if timeout, we should wait again until we get a definite response
-                            // otherwise, downstream may receive overlapping messages
-                            // we have retried waiting if timeout until we get a definite response, so it is impossible to get here
-                            RDX_RAISE_ERROR("{}: Unexpected outcome: timeout while sending frame to downstream {}",
-                                            __func__, ds.get_downstream_spec().get_name());
-                    }
-                } else {
-                    // TODO: this branch is not necessary anymore, it should never reach here
-                    // may or maynot have a response code, check the goal handle future
-                    if (wait_indefinitely) {
-                        //! Wait indefinitely for the goal handle future
-                        RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Waiting indefinitely for the goal handle future from downstream {}",
-                                     boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
-                        auto goal_handle = result.goal_handle_future.get();
-                        if (goal_handle) {
-                            result.response_code = ActionDownstreamResponse::ACCEPTED;
-                            result.goal_handle = goal_handle;
-                            if (output_result != nullptr) {
-                                *output_result = result;
-                            }
-                            return 0; // Success
-                        }
-                    } else {
-                        //! Regard as failure without additional waiting
-                        RDX_RAISE_ERROR("{}: Unexpected outcome: timeout while waiting for goal handle from downstream {}",
-                                        __func__, ds.get_downstream_spec().get_name());
-                    }
+                if (ds_idx.has_value()) {
+                    _reclaim_expired_entries_for_indices(std::vector<size_t>{*ds_idx}, false);
                 }
+            } else if (result.response_code.has_value()) {
+                if (*result.response_code == ActionDownstreamResponse::REJECTED) {
+                    RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Frame rejected by downstream {}",
+                                 boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
+                } else if (*result.response_code == ActionDownstreamResponse::TIMEOUT) {
+                    // Timeout after goal submission without abort: do not resend duplicate goal
+                    RDX_LOG_WARN(m_node_logger, __func__, false,
+                                 "Timeout waiting for goal response from downstream '{}'; aborting retry to avoid duplicate goal",
+                                 ds.get_downstream_spec().get_name());
+                    return -1;
+                }
+            } else {
+                RDX_LOG_WARN(m_node_logger, __func__, false,
+                             "Indefinite goal response from downstream '{}'; aborting retry",
+                             ds.get_downstream_spec().get_name());
+                return -1;
             }
 
             attempts++;
+            consecutive_rejects++;
+            if (!no_drop && attempts >= max_attempts) {
+                break;
+            }
+
             if (attempts < max_attempts) {
                 RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Retrying frame delivery to downstream {} (attempt {}/{})",
                              boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name(), attempts + 1, max_attempts);
             }
 
-            // sleep for the interval between attempts
-            std::this_thread::sleep_for(interval_between_attempts);
+            // Bounded exponential backoff with jitter, interruptible on abort_waiting() / shutdown
+            const auto backoff_delay = _compute_backoff_delay(interval_between_attempts, consecutive_rejects);
+            {
+                std::unique_lock<std::mutex> lock(m_window_state->mutex);
+                m_window_state->cv.wait_for(lock, backoff_delay, [this]() {
+                    return _is_aborting_or_shutting_down();
+                });
+            }
         }
 
         _debug_publish_failed_to_send_to_downstream(nullptr, &target_data, ds, attempts, max_attempts);
@@ -1571,11 +1695,650 @@ class AsyncActionOutputPort : public IStartStopProtocol
     }
 
   private:
-    //! used tbb to process the delivery tasks
-    std::shared_ptr<DeliveryTaskNode_t> m_delivery_task_node;
-    std::shared_ptr<tbb::flow::graph> m_delivery_graph;
-    tbb::task_group m_task_group; // all async tasks
+    //! Initialize per-downstream sliding-window tracking state aligned 1:1 with m_downstreams
+    void _init_downstream_windows()
+    {
+        std::lock_guard<std::mutex> lock(m_window_state->mutex);
+        m_window_state->windows.clear();
+        m_window_state->windows.reserve(m_downstreams.size());
+        for (const auto &ds : m_downstreams) {
+            const auto &spec = ds.get_downstream_spec();
+            const int64_t limit = spec.get_max_in_flight();
+            if (limit <= 0) {
+                RDX_RAISE_ERROR("[{}] Invalid max_in_flight={} for downstream '{}' (must be > 0)",
+                                __func__, limit, spec.get_name());
+            }
+            auto win = std::make_shared<DownstreamWindowState>();
+            win->max_in_flight = limit;
+            win->watchdog_timeout = spec.get_in_flight_watchdog_timeout();
+            win->in_flight = 0;
+            m_window_state->windows.push_back(std::move(win));
+        }
+        m_window_state->stopping.store(false, std::memory_order_release);
+    }
+
+    //! Resolve the index of a downstream inside m_downstreams
+    std::optional<size_t> _find_downstream_index(const Downstream_t &ds) const noexcept
+    {
+        if (!m_downstreams.empty()) {
+            const Downstream_t *base = m_downstreams.data();
+            const Downstream_t *ptr = &ds;
+            if (ptr >= base && ptr < base + m_downstreams.size()) {
+                return static_cast<size_t>(ptr - base);
+            }
+        }
+        const auto &target_name = ds.get_downstream_spec().get_name();
+        const auto &target_action = ds.get_downstream_spec().get_action_name();
+        for (size_t i = 0; i < m_downstreams.size(); ++i) {
+            if (m_downstreams[i].get_downstream_spec().get_name() == target_name &&
+                m_downstreams[i].get_downstream_spec().get_action_name() == target_action) {
+                return i;
+            }
+        }
+        return std::nullopt;
+    }
+
+    //! Resolve the effective drop strategy for a downstream given an optional request-level policy
+    static DropStrategy _resolve_effective_drop_strategy(
+        const Downstream_t &ds,
+        const DeliveryPolicy_t *prefer_delivery_policy)
+    {
+        if (prefer_delivery_policy != nullptr &&
+            prefer_delivery_policy->get_drop_strategy() != DropStrategy::DontCare) {
+            return prefer_delivery_policy->get_drop_strategy();
+        }
+        return ds.get_downstream_spec().get_delivery_policy().get_drop_strategy();
+    }
+
+    //! Check local precondition readiness while holding m_window_state->mutex
+    bool _is_precondition_met_locked(DeliveryPrecondition precondition) const
+    {
+        if (m_window_state->windows.empty()) {
+            return false;
+        }
+        if (precondition == DeliveryPrecondition::AnyDownstreamReady) {
+            for (const auto &window : m_window_state->windows) {
+                if (window && window->in_flight < window->max_in_flight) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (precondition == DeliveryPrecondition::AllDownstreamsReady) {
+            for (const auto &window : m_window_state->windows) {
+                if (!window || window->in_flight >= window->max_in_flight) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return true;
+    }
+
+    //! Compute next watchdog wake slice (<= 50 ms) across saturated downstreams while holding m_window_state->mutex
+    std::chrono::milliseconds _compute_watchdog_wait_slice_locked(
+        const std::vector<size_t> &indices) const
+    {
+        constexpr auto kMaxSlice = std::chrono::milliseconds(50);
+        auto best_slice = kMaxSlice;
+        const auto now = std::chrono::steady_clock::now();
+
+        for (size_t ds_idx : indices) {
+            if (ds_idx >= m_window_state->windows.size()) {
+                continue;
+            }
+            const auto &window = m_window_state->windows[ds_idx];
+            if (!window || window->watchdog_timeout <= TimeUnit_t::zero() ||
+                window->in_flight < window->max_in_flight) {
+                continue;
+            }
+            for (const auto &entry : window->active_entries) {
+                if (!entry || entry->completed.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                const auto elapsed = now - entry->sent_at;
+                if (elapsed >= window->watchdog_timeout) {
+                    return std::chrono::milliseconds::zero();
+                }
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    window->watchdog_timeout - elapsed);
+                const auto clamped = remaining > std::chrono::milliseconds::zero()
+                                         ? remaining
+                                         : std::chrono::milliseconds(1);
+                if (clamped < best_slice) {
+                    best_slice = clamped;
+                }
+            }
+        }
+        return best_slice;
+    }
+
+    //! Atomically claim an in-flight entry, decrement in_flight, fulfill result_promise, and wake waiters
+    static bool _claim_and_release_in_flight_entry(
+        const std::shared_ptr<WindowControlBlock> &window_cb,
+        const std::shared_ptr<DownstreamWindowState> &window,
+        const std::shared_ptr<InFlightEntry> &entry,
+        WrappedResult_t *wrapped_result,
+        ResultCallback_t *out_user_callback,
+        typename GoalHandle_t::SharedPtr *out_goal_handle = nullptr)
+    {
+        if (!window_cb || !window || !entry) {
+            return false;
+        }
+        if (entry->completed.exchange(true, std::memory_order_acq_rel)) {
+            return false;
+        }
+
+        typename GoalHandle_t::SharedPtr captured_goal_handle;
+        {
+            std::lock_guard<std::mutex> lock(window_cb->mutex);
+            if (window->in_flight > 0) {
+                --window->in_flight;
+            }
+            auto &entries = window->active_entries;
+            entries.erase(
+                std::remove_if(entries.begin(), entries.end(),
+                               [entry_id = entry->entry_id](const std::shared_ptr<InFlightEntry> &item) {
+                                   return !item || item->entry_id == entry_id;
+                               }),
+                entries.end());
+            captured_goal_handle = entry->goal_handle;
+            if (out_user_callback != nullptr) {
+                *out_user_callback = std::move(entry->user_result_callback);
+            } else {
+                entry->user_result_callback = nullptr;
+            }
+        }
+
+        if (out_goal_handle != nullptr) {
+            *out_goal_handle = captured_goal_handle;
+        }
+
+        if (wrapped_result != nullptr) {
+            if (captured_goal_handle != nullptr && wrapped_result->goal_id == rclcpp_action::GoalUUID{}) {
+                wrapped_result->goal_id = captured_goal_handle->get_goal_id();
+            }
+            if (entry->result_promise != nullptr) {
+                try {
+                    entry->result_promise->set_value(*wrapped_result);
+                } catch (const std::future_error &) {
+                }
+            }
+        }
+
+        window_cb->cv.notify_all();
+        return true;
+    }
+
+    //! Complete an in-flight entry and optionally invoke the chained user result_callback outside locks
+    static bool _complete_in_flight_entry(
+        const std::shared_ptr<WindowControlBlock> &window_cb,
+        const std::shared_ptr<DownstreamWindowState> &window,
+        const std::shared_ptr<InFlightEntry> &entry,
+        const WrappedResult_t *wrapped_result,
+        bool invoke_user_callback)
+    {
+        WrappedResult_t result_copy;
+        WrappedResult_t *result_ptr = nullptr;
+        if (wrapped_result != nullptr) {
+            result_copy = *wrapped_result;
+            result_ptr = &result_copy;
+        }
+
+        ResultCallback_t user_cb;
+        const bool claimed = _claim_and_release_in_flight_entry(
+            window_cb, window, entry, result_ptr,
+            invoke_user_callback ? &user_cb : nullptr);
+        if (!claimed) {
+            return false;
+        }
+        if (invoke_user_callback && user_cb && result_ptr != nullptr) {
+            user_cb(*result_ptr);
+        }
+        return true;
+    }
+
+    //! Reclaim expired in-flight entries on specified downstreams using server liveness checks and best-effort cancel
+    size_t _reclaim_expired_entries_for_indices(const std::vector<size_t> &indices,
+                                                bool require_saturated)
+    {
+        struct Candidate {
+            size_t ds_idx{0};
+            std::shared_ptr<DownstreamWindowState> window;
+            std::shared_ptr<InFlightEntry> entry;
+            int64_t elapsed_ms{0};
+            int64_t timeout_ms{0};
+        };
+
+        std::vector<Candidate> candidates;
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(m_window_state->mutex);
+            for (size_t ds_idx : indices) {
+                if (ds_idx >= m_window_state->windows.size()) {
+                    continue;
+                }
+                const auto &window = m_window_state->windows[ds_idx];
+                if (!window || window->watchdog_timeout <= TimeUnit_t::zero()) {
+                    continue;
+                }
+                if (require_saturated && window->in_flight < window->max_in_flight) {
+                    continue;
+                }
+                for (const auto &entry : window->active_entries) {
+                    if (!entry || entry->completed.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    const auto elapsed = now - entry->sent_at;
+                    if (elapsed >= window->watchdog_timeout) {
+                        Candidate c;
+                        c.ds_idx = ds_idx;
+                        c.window = window;
+                        c.entry = entry;
+                        c.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+                        c.timeout_ms = std::chrono::duration_cast<std::chrono::milliseconds>(window->watchdog_timeout).count();
+                        candidates.push_back(std::move(c));
+                    }
+                }
+            }
+        }
+
+        size_t reclaimed = 0;
+        for (auto &c : candidates) {
+            if (c.entry->completed.load(std::memory_order_acquire)) {
+                continue;
+            }
+
+            typename ActionClient_t::SharedPtr client;
+            std::string ds_name;
+            std::string action_name;
+            if (c.ds_idx < m_downstreams.size()) {
+                client = m_downstreams[c.ds_idx].get_action_client();
+                ds_name = m_downstreams[c.ds_idx].get_downstream_spec().get_name();
+                action_name = m_downstreams[c.ds_idx].get_downstream_spec().get_action_name();
+            }
+
+            const bool server_ready = (client != nullptr) && client->action_server_is_ready();
+
+            WrappedResult_t aborted_result;
+            aborted_result.code = rclcpp_action::ResultCode::ABORTED;
+
+            ResultCallback_t user_cb;
+            typename GoalHandle_t::SharedPtr goal_handle;
+            const bool claimed = _claim_and_release_in_flight_entry(
+                m_window_state, c.window, c.entry, &aborted_result, &user_cb, &goal_handle);
+            if (!claimed) {
+                continue;
+            }
+
+            bool cancel_requested = false;
+            if (server_ready && client != nullptr && goal_handle != nullptr) {
+                try {
+                    (void)client->async_cancel_goal(goal_handle);
+                    cancel_requested = true;
+                } catch (const std::exception &) {
+                    // Best-effort cancellation; server or client may have already cleared the goal.
+                }
+            }
+
+            RDX_LOG_WARN(
+                m_node_logger, __func__, false,
+                "Watchdog reclaimed stale in-flight goal on downstream '{}' (action='{}', "
+                "elapsed={}ms, timeout={}ms, server_ready={}, cancel_requested={})",
+                ds_name, action_name, c.elapsed_ms, c.timeout_ms,
+                server_ready ? "true" : "false",
+                cancel_requested ? "true" : "false");
+
+            if (user_cb) {
+                user_cb(aborted_result);
+            }
+            ++reclaimed;
+        }
+        return reclaimed;
+    }
+
+    //! Evaluate or wait on a local sliding-window precondition across all downstreams (zero Ping RPCs)
+    bool _wait_or_check_precondition(DeliveryPrecondition precondition, bool should_wait)
+    {
+        if (m_downstreams.empty()) {
+            return false;
+        }
+
+        std::vector<size_t> all_indices;
+        all_indices.reserve(m_downstreams.size());
+        for (size_t i = 0; i < m_downstreams.size(); ++i) {
+            all_indices.push_back(i);
+        }
+
+        while (true) {
+            if (_is_aborting_or_shutting_down()) {
+                return false;
+            }
+
+            bool need_watchdog_check = false;
+            {
+                std::unique_lock<std::mutex> lock(m_window_state->mutex);
+                if (_is_precondition_met_locked(precondition)) {
+                    return true;
+                }
+
+                if (!should_wait) {
+                    if (_compute_watchdog_wait_slice_locked(all_indices) == std::chrono::milliseconds::zero()) {
+                        need_watchdog_check = true;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    const auto wait_slice = _compute_watchdog_wait_slice_locked(all_indices);
+                    if (wait_slice == std::chrono::milliseconds::zero()) {
+                        need_watchdog_check = true;
+                    } else {
+                        m_window_state->cv.wait_for(lock, wait_slice, [&]() {
+                            return _is_precondition_met_locked(precondition) ||
+                                   _is_aborting_or_shutting_down();
+                        });
+                        if (_is_precondition_met_locked(precondition)) {
+                            return true;
+                        }
+                        if (_is_aborting_or_shutting_down()) {
+                            return false;
+                        }
+                        need_watchdog_check = true;
+                    }
+                }
+            }
+
+            if (need_watchdog_check) {
+                const size_t reclaimed = _reclaim_expired_entries_for_indices(all_indices, false);
+                if (!should_wait && reclaimed == 0) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    //! Acquire a sliding-window slot for ds_idx (waits if no_drop, drops locally if !no_drop)
+    std::shared_ptr<InFlightEntry> _acquire_window_slot(
+        size_t ds_idx,
+        bool no_drop,
+        const ResultCallback_t &user_result_callback,
+        ResultFuture_t &out_result_future)
+    {
+        if (ds_idx >= m_window_state->windows.size() || !m_window_state->windows[ds_idx]) {
+            return nullptr;
+        }
+        const auto &window = m_window_state->windows[ds_idx];
+        const std::vector<size_t> single_idx{ds_idx};
+
+        bool swept_non_saturated = false;
+        while (true) {
+            if (_is_aborting_or_shutting_down()) {
+                return nullptr;
+            }
+
+            bool need_watchdog_check = false;
+            bool check_saturated_only = true;
+            {
+                std::unique_lock<std::mutex> lock(m_window_state->mutex);
+                if (window->in_flight < window->max_in_flight) {
+                    // O(1) staleness check on the oldest active entry so partial watchdog
+                    // reclamation cannot leave remaining dead-peer entries leaked when not saturated
+                    if (!swept_non_saturated &&
+                        window->watchdog_timeout > TimeUnit_t::zero() &&
+                        !window->active_entries.empty()) {
+                        const auto now = std::chrono::steady_clock::now();
+                        for (const auto &existing : window->active_entries) {
+                            if (existing && !existing->completed.load(std::memory_order_acquire)) {
+                                if ((now - existing->sent_at) >= window->watchdog_timeout) {
+                                    need_watchdog_check = true;
+                                    check_saturated_only = false;
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!need_watchdog_check) {
+                        auto entry = std::make_shared<InFlightEntry>();
+                        entry->entry_id = m_next_in_flight_entry_id.fetch_add(1, std::memory_order_relaxed);
+                        entry->sent_at = std::chrono::steady_clock::now();
+                        entry->result_promise = std::make_shared<ResultPromise_t>();
+                        entry->user_result_callback = user_result_callback;
+                        out_result_future = entry->result_promise->get_future().share();
+                        ++window->in_flight;
+                        window->active_entries.push_back(entry);
+                        return entry;
+                    }
+                } else if (!no_drop) {
+                    if (window->watchdog_timeout > TimeUnit_t::zero() &&
+                        _compute_watchdog_wait_slice_locked(single_idx) == std::chrono::milliseconds::zero()) {
+                        need_watchdog_check = true;
+                    } else {
+                        return nullptr;
+                    }
+                } else {
+                    const auto wait_slice = _compute_watchdog_wait_slice_locked(single_idx);
+                    if (wait_slice == std::chrono::milliseconds::zero()) {
+                        need_watchdog_check = true;
+                    } else {
+                        m_window_state->cv.wait_for(lock, wait_slice, [&]() {
+                            return window->in_flight < window->max_in_flight ||
+                                   _is_aborting_or_shutting_down();
+                        });
+                        if (window->in_flight >= window->max_in_flight && !_is_aborting_or_shutting_down()) {
+                            need_watchdog_check = (window->watchdog_timeout > TimeUnit_t::zero());
+                        }
+                    }
+                }
+            }
+
+            if (need_watchdog_check) {
+                if (!check_saturated_only) {
+                    swept_non_saturated = true;
+                }
+                const size_t reclaimed = _reclaim_expired_entries_for_indices(single_idx, check_saturated_only);
+                if (check_saturated_only && !no_drop && reclaimed == 0) {
+                    return nullptr;
+                }
+            }
+        }
+    }
+
+    //! Compute bounded exponential backoff delay with 0.75x-1.25x jitter for overflow REJECT retries
+    static std::chrono::microseconds _compute_backoff_delay(TimeUnit_t base_interval,
+                                                            int64_t consecutive_rejects)
+    {
+        int64_t base_us = std::chrono::duration_cast<std::chrono::microseconds>(base_interval).count();
+        if (base_us <= 0) {
+            base_us = 1000; // 1 ms minimum floor
+        }
+        const int64_t scaled_base_cap_us =
+            (base_us > (std::numeric_limits<int64_t>::max() / 16))
+                ? std::numeric_limits<int64_t>::max()
+                : (base_us * 16);
+        const int64_t cap_us = std::max<int64_t>(scaled_base_cap_us, 100'000); // >= 100 ms
+
+        const int64_t exp_step = std::max<int64_t>(0, consecutive_rejects - 1);
+        int64_t raw_us = base_us;
+        for (int64_t s = 0; s < std::min<int64_t>(exp_step, 20); ++s) {
+            if (raw_us >= cap_us / 2) {
+                raw_us = cap_us;
+                break;
+            }
+            raw_us *= 2;
+        }
+        raw_us = std::min<int64_t>(raw_us, cap_us);
+
+        thread_local std::mt19937_64 rng([]() {
+            std::random_device rd;
+            uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+            seed ^= static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+            seed ^= static_cast<uint64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+            return seed;
+        }());
+        std::uniform_real_distribution<double> jitter_dist(0.75, 1.25);
+        const double jittered = static_cast<double>(raw_us) * jitter_dist(rng);
+        const int64_t delay_us = std::max<int64_t>(1, static_cast<int64_t>(jittered));
+        return std::chrono::microseconds(delay_us);
+    }
+
+    //! Spawn the per-port dedicated delivery worker thread
+    void _start_delivery_worker()
+    {
+        _stop_delivery_worker();
+        std::lock_guard<std::mutex> lock(m_queue_mutex);
+        m_delivery_queue.clear();
+        m_worker_stop_requested = false;
+        m_worker_running = true;
+        m_task_in_progress = false;
+        m_delivery_worker_thread = std::thread([this]() { this->_delivery_worker_loop(); });
+        m_delivery_worker_id = m_delivery_worker_thread.get_id();
+    }
+
+    //! Request delivery worker exit, wait for graceful drain (or immediate unwind if aborted), and join
+    void _stop_delivery_worker()
+    {
+        std::thread thread_to_join;
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            m_worker_stop_requested = true;
+            if (m_delivery_worker_thread.joinable()) {
+                thread_to_join = std::move(m_delivery_worker_thread);
+            }
+        }
+        m_queue_not_empty_cv.notify_all();
+        m_queue_not_full_cv.notify_all();
+        if (thread_to_join.joinable()) {
+            if (std::this_thread::get_id() == thread_to_join.get_id()) {
+                thread_to_join.detach();
+            } else {
+                thread_to_join.join();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            m_worker_running = false;
+            m_delivery_worker_id = std::thread::id{};
+        }
+        m_queue_drained_cv.notify_all();
+    }
+
+    //! Dedicated per-port delivery loop guaranteeing forward progress independent of shared thread pools
+    void _delivery_worker_loop()
+    {
+        while (true) {
+            DeliveryTask_t task;
+            {
+                std::unique_lock<std::mutex> lock(m_queue_mutex);
+                m_queue_not_empty_cv.wait_for(lock, std::chrono::milliseconds(50), [this]() {
+                    return !m_delivery_queue.empty() ||
+                           m_worker_stop_requested ||
+                           _is_aborting_or_shutting_down();
+                });
+
+                if (_is_aborting_or_shutting_down()) {
+                    if (!m_delivery_queue.empty()) {
+                        m_delivery_queue.clear();
+                        m_queue_not_full_cv.notify_all();
+                    }
+                    if (m_worker_stop_requested) {
+                        m_worker_running = false;
+                        m_delivery_worker_id = std::thread::id{};
+                        m_queue_drained_cv.notify_all();
+                        m_queue_not_full_cv.notify_all();
+                        return;
+                    }
+                    m_queue_drained_cv.notify_all();
+                    m_queue_not_empty_cv.wait_for(lock, std::chrono::milliseconds(50), [this]() {
+                        return m_worker_stop_requested || !_is_aborting_or_shutting_down();
+                    });
+                    if (m_worker_stop_requested) {
+                        m_worker_running = false;
+                        m_delivery_worker_id = std::thread::id{};
+                        m_queue_drained_cv.notify_all();
+                        m_queue_not_full_cv.notify_all();
+                        return;
+                    }
+                    continue;
+                }
+
+                if (m_delivery_queue.empty()) {
+                    if (m_worker_stop_requested) {
+                        m_worker_running = false;
+                        m_delivery_worker_id = std::thread::id{};
+                        m_queue_drained_cv.notify_all();
+                        m_queue_not_full_cv.notify_all();
+                        return;
+                    }
+                    continue;
+                }
+
+                task = std::move(m_delivery_queue.front());
+                m_delivery_queue.pop_front();
+                m_task_in_progress = true;
+            }
+
+            // Event-driven wakeup for producers waiting in push_request()
+            m_queue_not_full_cv.notify_one();
+
+            try {
+                RDX_PERF_NODE_SCOPE(this->_perf_node_name());
+                DeliveryTask_t preprocessed_task;
+                const int prep_ret = this->_do_task_delivery_preprocess(task, preprocessed_task);
+                if (prep_ret != 0) {
+                    RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID,
+                                 "Failed to preprocess data, error code: {}", prep_ret);
+                }
+                if (!_is_aborting_or_shutting_down()) {
+                    const auto result = this->_do_task_delivery_main(preprocessed_task);
+                    if (result.result_code != DeliveryResultCode::Success) {
+                        RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID,
+                                     "Failed to deliver data, error code: {}", static_cast<int>(result.result_code));
+                    }
+                }
+            } catch (const std::exception &ex) {
+                RDX_LOG_ERROR(m_node_logger, __func__, false,
+                              "Unhandled exception in output port delivery worker: {}", ex.what());
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(m_queue_mutex);
+                m_task_in_progress = false;
+                if (_is_aborting_or_shutting_down() && !m_delivery_queue.empty()) {
+                    m_delivery_queue.clear();
+                    m_queue_not_full_cv.notify_all();
+                }
+                if (m_delivery_queue.empty()) {
+                    m_queue_drained_cv.notify_all();
+                }
+            }
+        }
+    }
+
+    //! Check whether port waits have been aborted or the ROS 2 node/system is shutting down
+    bool _is_aborting_or_shutting_down() const
+    {
+        return m_window_state->stopping.load(std::memory_order_acquire) || _is_shutting_down();
+    }
+
     rclcpp::Logger m_node_logger;
+
+    // per-downstream sliding-window synchronization state (kept outside copyable Downstream_t)
+    std::shared_ptr<WindowControlBlock> m_window_state{std::make_shared<WindowControlBlock>()};
+    std::atomic<uint64_t> m_next_in_flight_entry_id{1};
+
+    // per-port dedicated delivery worker and bounded FIFO queue
+    std::mutex m_queue_mutex;
+    std::condition_variable m_queue_not_empty_cv;
+    std::condition_variable m_queue_not_full_cv;
+    std::condition_variable m_queue_drained_cv;
+    std::deque<DeliveryTask_t> m_delivery_queue;
+    size_t m_delivery_queue_capacity{1};
+    bool m_worker_running{false};
+    bool m_worker_stop_requested{false};
+    bool m_task_in_progress{false};
+    std::thread::id m_delivery_worker_id{};
+    std::thread m_delivery_worker_thread;
 
     // check if all downstreams are ready (action servers started)
     std::atomic<bool> m_checked_downstreams_online{false};

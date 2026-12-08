@@ -1,31 +1,100 @@
-from attrs import define, field, asdict
+from __future__ import annotations
+
+from typing import Any
+
 import attrs.validators as av
-from typing import Literal
+from attrs import Attribute, define, field
+
 import redoxi_common_py.common_types as commonTypes
-from redoxi_common_py.common_types import *
+from redoxi_common_py.common_types import (
+    DefaultSettings,
+    DeliveryPrecondition,
+    DropStrategy,
+    FramePayloadPolicy,
+    ImageSize,
+    JsonConvertible,
+    RedoxiTimeUnit,
+)
 
 __all__ = [
-    "InputPortConfig",
-    "RetryPolicy",
     "DeliveryPolicy",
     "DownstreamSpec",
+    "InputPortConfig",
     "OutputPortConfig",
+    "RetryPolicy",
 ] + commonTypes.__all__
+
+
+def _validate_strict_int(
+    _instance: object,
+    attribute: Attribute[Any],
+    value: object,
+) -> None:
+    """Validate that an attribute value is an ``int`` and not a ``bool``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"'{attribute.name}' must be an int (not bool), got {type(value).__name__}"
+        )
+
+
+def _validate_positive_int(
+    _instance: object,
+    attribute: Attribute[Any],
+    value: object,
+) -> None:
+    """Validate that an attribute value is a strictly positive ``int`` (not ``bool``)."""
+    _validate_strict_int(_instance, attribute, value)
+    assert isinstance(value, int)
+    if value <= 0:
+        raise ValueError(f"'{attribute.name}' must be > 0, got {value}")
+
+
+def _validate_optional_strict_int(
+    _instance: object,
+    attribute: Attribute[Any],
+    value: object,
+) -> None:
+    """Validate that an optional attribute is ``None`` or a non-bool ``int``."""
+    if value is None:
+        return
+    _validate_strict_int(_instance, attribute, value)
 
 
 @define(kw_only=True)
 class InputPortConfig(commonTypes.JsonConvertible):
+    """Configuration for an asynchronous ROS 2 action input port.
+
+    Attributes
+    ----------
+    _action_goal_type : str | None
+        Optional ROS 2 action goal type annotation for documentation/tools.
+    _time_unit : RedoxiTimeUnit
+        Time unit for numeric duration fields on this configuration.
+    buffer_capacity : int | None
+        Maximum number of queued incoming goals (defaults to ``8``). Values
+        ``<= 0`` opt into an unbounded queue.
+    action_name : str
+        ROS 2 action name served by this input port.
+    goal_result_expire_time : int | None
+        Optional action server result retention time in ``_time_unit``.
+    """
+
     _action_goal_type: str | None = field(default=None)
     _time_unit: commonTypes.RedoxiTimeUnit = field(
         default=commonTypes.DefaultSettings.time_unit
     )
-    buffer_capacity: int | None = field(default=1)
+    buffer_capacity: int | None = field(
+        default=commonTypes.DefaultSettings.input_buffer_capacity,
+        validator=_validate_optional_strict_int,
+    )
     action_name: str = field()
     goal_result_expire_time: int | None = field(default=None)
 
 
 @define(kw_only=True)
 class RetryPolicy(commonTypes.JsonConvertible):
+    """Retry count and timeout parameters for asynchronous action delivery."""
+
     _time_unit: commonTypes.RedoxiTimeUnit = field(
         default=commonTypes.DefaultSettings.time_unit
     )
@@ -45,6 +114,8 @@ class RetryPolicy(commonTypes.JsonConvertible):
 
 @define(kw_only=True)
 class DeliveryPolicy(commonTypes.JsonConvertible):
+    """Retry, delivery precondition, and drop policy for outgoing action requests."""
+
     retry_policy: RetryPolicy = field(factory=RetryPolicy)
     precondition: commonTypes.DeliveryPrecondition | None = field(default=None)
     drop_strategy: commonTypes.DropStrategy | None = field(default=None)
@@ -65,6 +136,13 @@ class DownstreamSpec(commonTypes.JsonConvertible):
     frame_payload_policy : FramePayloadPolicy
         Policy governing whether outgoing frame pixel payloads are kept
         (``FramePayloadPolicy.Keep``) or detached (``FramePayloadPolicy.Detach``).
+    max_in_flight : int
+        Maximum number of concurrently active goals allowed on this downstream
+        sliding window. Must be a positive integer (defaults to ``4``).
+    in_flight_watchdog_timeout : int
+        Liveness watchdog timeout in microseconds for reclaiming stale in-flight
+        window slots when a peer stalls or crashes (defaults to ``10_000_000``,
+        i.e., 10 seconds). Values ``<= 0`` disable watchdog reclamation.
     create_debug_pub : bool
         Whether to create per-downstream debug visualization publishers.
     debug_topic_source_data_sending : str | None
@@ -88,6 +166,14 @@ class DownstreamSpec(commonTypes.JsonConvertible):
         default=commonTypes.FramePayloadPolicy.Keep,
         validator=av.instance_of(commonTypes.FramePayloadPolicy),
     )
+    max_in_flight: int = field(
+        default=commonTypes.DefaultSettings.max_in_flight,
+        validator=_validate_positive_int,
+    )
+    in_flight_watchdog_timeout: int = field(
+        default=commonTypes.DefaultSettings.in_flight_watchdog_timeout,
+        validator=_validate_strict_int,
+    )
     create_debug_pub: bool = field(default=False)
     debug_topic_source_data_sending: str | None = field(default=None)
     debug_topic_source_data_succeeded: str | None = field(default=None)
@@ -99,6 +185,8 @@ class DownstreamSpec(commonTypes.JsonConvertible):
 
 @define(kw_only=True)
 class OutputPortConfig(commonTypes.JsonConvertible):
+    """Configuration for an asynchronous ROS 2 action output port."""
+
     _action_goal_type: str | None = field(default=None)
     downstream_specs: list[DownstreamSpec] = field(factory=list)
     num_buffer_requests: int = field(default=1)
@@ -112,3 +200,15 @@ class OutputPortConfig(commonTypes.JsonConvertible):
     visualization_topic_for_target_data: str | None = field(default=None)
     probe_topic_for_source_data: str | None = field(default=None)
     probe_topic_for_target_data: str | None = field(default=None)
+
+
+# Keep explicit re-export references visible to static analyzers.
+_REEXPORTS = (
+    DefaultSettings,
+    DeliveryPrecondition,
+    DropStrategy,
+    FramePayloadPolicy,
+    ImageSize,
+    JsonConvertible,
+    RedoxiTimeUnit,
+)

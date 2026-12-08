@@ -90,6 +90,7 @@ class Yolo8BaseNode : public common_nodes::StartStopNode
     int _start() override;
     int _stop() override;
     void _step() override;
+    void _on_before_stop_step_thread() override;
     int _update_init_config(std::shared_ptr<BaseInitConfig_t> init_config) override;
     int _update_runtime_config(std::shared_ptr<BaseRuntimeConfig_t> runtime_config) override;
 
@@ -194,7 +195,32 @@ Yolo8BaseNode<TModel>::Yolo8BaseNode(const std::string &node_name,
 template <YoloModelConcept TModel>
 Yolo8BaseNode<TModel>::~Yolo8BaseNode() noexcept
 {
-    _close_all_ports();
+    _stop_step_thread();
+    try {
+        m_async_task_group.wait();
+    } catch (...) {
+    }
+    try {
+        _close_all_ports();
+    } catch (...) {
+    }
+}
+
+template <YoloModelConcept TModel>
+void Yolo8BaseNode<TModel>::_on_before_stop_step_thread()
+{
+    if (m_detection_request_input_port) {
+        m_detection_request_input_port->abort_pop();
+    }
+    if (m_image_request_input_port) {
+        m_image_request_input_port->abort_pop();
+    }
+    if (m_image_request_output_port) {
+        m_image_request_output_port->abort_waiting();
+    }
+    if (m_impl) {
+        m_impl->inference_resource_pool.abort();
+    }
 }
 
 template <YoloModelConcept TModel>
@@ -798,11 +824,15 @@ template <YoloModelConcept TModel>
 void Yolo8BaseNode<TModel>::_step()
 {
     // RDX_INFO_DEV(this, __func__, false, "{}", "Stepping");
-    if (m_detection_request_input_port && m_impl->work_then_reply_handler) {
-        _process_detection_request();
-    }
-    if (m_image_request_input_port && m_impl->work_then_send_handler) {
-        _process_image_request();
+    try {
+        if (m_detection_request_input_port && m_impl->work_then_reply_handler) {
+            _process_detection_request();
+        }
+        if (m_image_request_input_port && m_impl->work_then_send_handler) {
+            _process_image_request();
+        }
+    } catch (const tbb::user_abort &) {
+        // Inference resource pool wait was aborted during node teardown.
     }
 }
 

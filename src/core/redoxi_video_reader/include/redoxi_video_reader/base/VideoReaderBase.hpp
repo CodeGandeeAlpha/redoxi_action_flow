@@ -86,6 +86,7 @@ class RedoxiVideoReaderBase : public common_nodes::OpenCloseNode
     int _stop() override;
     int _close() override;
     void _step() override;
+    void _on_before_stop_step_thread() override;
     int _update_init_config(std::shared_ptr<RootInitConfig_t> config) override;
     int _update_runtime_config(std::shared_ptr<RootRuntimeConfig_t> config) override;
 

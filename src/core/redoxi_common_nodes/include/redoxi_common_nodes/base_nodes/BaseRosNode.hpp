@@ -13,7 +13,9 @@ using BaseLifecycleNode = nav2_util::LifecycleNode;
 using BaseLifecycleNode = rclcpp_lifecycle::LifecycleNode;
 #endif
 
+#include <condition_variable>
 #include <future>
+#include <mutex>
 #include <tbb/task_group.h>
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -197,6 +199,16 @@ class BaseRosNode : public BaseLifecycleNode
     //! Stop the step thread asynchronously, call be called in the step thread
     std::shared_future<void> _async_stop_step_thread();
 
+    /**
+     * @brief Hook invoked before joining the step thread during stop or destruction.
+     * @details Called after `m_step_running` is set to false and `m_step_cv` is notified,
+     *          immediately before `m_step_thread->join()`. Subclasses with blocking ports,
+     *          queues, or helper threads should override this method to unblock waiting calls.
+     */
+    virtual void _on_before_stop_step_thread()
+    {
+    }
+
   protected:
     //! Json parameters read from ros parameters
     nlohmann::json m_json_parameters;
@@ -221,6 +233,12 @@ class BaseRosNode : public BaseLifecycleNode
     //! make it private so that we can use it in constructor and destructor
     void _internal_stop_step_thread();
     void _internal_start_step_thread();
+
+    //! Serializes step-thread start and stop transitions
+    std::mutex m_step_lifecycle_mutex;
+    //! Guards m_step_running and wakes interruptible inter-step waits
+    std::mutex m_step_mutex;
+    std::condition_variable m_step_cv;
 };
 
 //! Load config from node parameters

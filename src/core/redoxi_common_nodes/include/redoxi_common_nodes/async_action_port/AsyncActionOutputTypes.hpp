@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <chrono>
 #include <sensor_msgs/msg/image.hpp>
@@ -783,6 +784,14 @@ class DefaultDownstreamSpec
   public:
     using ActionType_t = ActionType;
     using DeliveryPolicy_t = DeliveryPolicyType;
+    using TimeUnit_t = typename DeliveryPolicy_t::RetryPolicyType_t::DurationType_t;
+
+    //! Default maximum concurrent in-flight goals permitted per downstream channel.
+    inline static constexpr int64_t DefaultMaxInFlight = 4;
+
+    //! Default in-flight watchdog timeout for reclaiming stale goals from dead/wedged peers.
+    inline static constexpr TimeUnit_t DefaultInFlightWatchdogTimeout =
+        std::chrono::duration_cast<TimeUnit_t>(std::chrono::seconds(10));
 
     using SourceVisualizationPublisher_t = SourceVisualizationPublisherType;
     using TargetVisualizationPublisher_t = TargetVisualizationPublisherType;
@@ -849,6 +858,54 @@ class DefaultDownstreamSpec
     virtual void set_frame_payload_policy(FramePayloadPolicy policy)
     {
         this->frame_payload_policy = policy;
+    }
+
+    /**
+     * @brief Get the sliding-window maximum number of concurrent in-flight goals for this downstream.
+     * @return Maximum in-flight goal count (positive integer, defaults to 4).
+     */
+    virtual int64_t get_max_in_flight() const
+    {
+        return this->max_in_flight;
+    }
+
+    /**
+     * @brief Set the sliding-window maximum number of concurrent in-flight goals for this downstream.
+     * @param limit Positive maximum in-flight goal count; values <= 0 are rejected.
+     */
+    virtual void set_max_in_flight(int64_t limit)
+    {
+        if (limit <= 0) {
+            RDX_RAISE_ERROR("[{}] max_in_flight must be positive (> 0), got {}", __func__, limit);
+        }
+        this->max_in_flight = limit;
+    }
+
+    /**
+     * @brief Get the in-flight watchdog timeout for reclaiming stale goals on this downstream.
+     * @return Watchdog duration in TimeUnit_t (defaults to 10 seconds; <= 0 disables watchdog).
+     */
+    virtual TimeUnit_t get_in_flight_watchdog_timeout() const
+    {
+        return this->in_flight_watchdog_timeout;
+    }
+
+    /**
+     * @brief Set the in-flight watchdog timeout for reclaiming stale goals on this downstream.
+     * @param timeout Watchdog timeout duration; values <= TimeUnit_t::zero() disable watchdog reclamation.
+     */
+    virtual void set_in_flight_watchdog_timeout(TimeUnit_t timeout)
+    {
+        this->in_flight_watchdog_timeout = timeout;
+    }
+
+    /**
+     * @brief Validate sliding-window configuration invariants for this downstream specification.
+     * @return True if configuration is valid (max_in_flight > 0), false otherwise.
+     */
+    virtual bool validate() const
+    {
+        return this->max_in_flight > 0;
     }
 
     //! Get whether to use debug publish
@@ -971,6 +1028,12 @@ class DefaultDownstreamSpec
     //! Policy governing whether outgoing frame pixel payloads are kept or detached
     FramePayloadPolicy frame_payload_policy{FramePayloadPolicy::Keep};
 
+    //! Maximum number of concurrent in-flight goals permitted on this downstream channel
+    int64_t max_in_flight{DefaultMaxInFlight};
+
+    //! Watchdog timeout for reclaiming stale in-flight slots (<= 0 disables watchdog)
+    TimeUnit_t in_flight_watchdog_timeout{DefaultInFlightWatchdogTimeout};
+
     //! Whether to use debug publish
     bool create_debug_pub{false};
 
@@ -989,6 +1052,8 @@ class DefaultDownstreamSpec
               JS_MEMBER(action_name),
               JS_MEMBER(delivery_policy),
               JS_MEMBER(frame_payload_policy),
+              JS_MEMBER(max_in_flight),
+              JS_MEMBER(in_flight_watchdog_timeout),
               JS_MEMBER(create_debug_pub),
               JS_MEMBER(debug_topic_source_data_sending),
               JS_MEMBER(debug_topic_source_data_succeeded),
@@ -1317,6 +1382,10 @@ class DefaultDownstream
     {
         if (node == nullptr) {
             RDX_RAISE_ERROR("[{}()]: Node is nullptr when initializing downstream with spec '{}'", __func__, spec.get_name());
+        }
+        if (spec.get_max_in_flight() <= 0) {
+            RDX_RAISE_ERROR("[{}()]: Invalid max_in_flight={} for downstream '{}' (must be > 0)",
+                            __func__, spec.get_max_in_flight(), spec.get_name());
         }
 
         m_downstream_spec = spec;

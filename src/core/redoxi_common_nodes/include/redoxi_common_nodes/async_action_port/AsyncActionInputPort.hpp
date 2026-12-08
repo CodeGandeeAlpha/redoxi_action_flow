@@ -1,14 +1,18 @@
 #pragma once
 
 #include <array>
-#include <cstdint>
-#include <functional>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <utility>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 
 #include <tbb/concurrent_hash_map.h>
-#include <tbb/concurrent_queue.h>
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/thread/synchronized_value.hpp>
 
@@ -118,7 +122,10 @@ class AsyncActionInputPort : public IStartStopProtocol
         m_ping_response = std::make_shared<ActionResult_t>();
     }
 
-    virtual ~AsyncActionInputPort() noexcept = default;
+    virtual ~AsyncActionInputPort() noexcept
+    {
+        abort_pop();
+    }
 
     // useful types
     using MasterSpec_t = TSpec; // master specification of this port
@@ -180,9 +187,10 @@ class AsyncActionInputPort : public IStartStopProtocol
         }
 
         // initialize the queue
-        int64_t buffer_capacity = m_init_config->get_buffer_capacity();
-        if (buffer_capacity > 0) {
-            m_source_data_queue.set_capacity(buffer_capacity);
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            m_buffer_capacity = m_init_config->get_buffer_capacity();
+            m_aborting = false;
         }
 
         // state transition: BEFORE_INIT -> STOPPED
@@ -205,10 +213,29 @@ class AsyncActionInputPort : public IStartStopProtocol
             RDX_RAISE_ERROR("[{}] Port is not in the correct status, got {}", __func__, NodeStatusCodeToString(m_status));
         }
 
-        // state transition: STOPPED -> STARTED
-        _set_status(NodeStatusCode::STARTED);
+        // Clear sticky abort before transitioning STOPPED -> STARTED.
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            m_aborting = false;
+            _set_status(NodeStatusCode::STARTED);
+        }
 
         return 0;
+    }
+
+    /**
+     * @brief Abort any blocking pop_source_data() calls without throwing.
+     * @details Sets the sticky abort flag under the queue mutex and wakes all waiting readers
+     *          so they return nullptr promptly. Safe to call repeatedly or before pop_source_data()
+     *          is entered; reset automatically on the next start().
+     */
+    void abort_pop()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            m_aborting = true;
+        }
+        m_queue_cv.notify_all();
     }
 
     //! Stop the port, state transition: STARTED -> STOPPED
@@ -218,6 +245,7 @@ class AsyncActionInputPort : public IStartStopProtocol
     {
         // already stopped?
         if (m_status == NodeStatusCode::STOPPED) {
+            abort_pop();
             return 0;
         }
 
@@ -226,15 +254,20 @@ class AsyncActionInputPort : public IStartStopProtocol
             RDX_RAISE_ERROR("[{}] Port is not in the correct status, got {}", __func__, NodeStatusCodeToString(m_status));
         }
 
-        // reset the queue
-        _reset_queue();
+        // Transition STARTED -> STOPPED and wake waiting readers BEFORE draining.
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            _set_status(NodeStatusCode::STOPPED);
+            m_aborting = true;
+        }
+        m_queue_cv.notify_all();
 
-        // state transition: STARTED -> STOPPED
-        _set_status(NodeStatusCode::STOPPED);
+        // drain remaining queued requests
+        _reset_queue();
         return 0;
     }
 
-    //! Set the buffer size, negative value means unbounded
+    //! Set the buffer size, non-positive value (<= 0) means unbounded
     //! @note you should only call this when stopped
     void set_buffer_capacity(int64_t size)
     {
@@ -243,26 +276,38 @@ class AsyncActionInputPort : public IStartStopProtocol
             RDX_RAISE_ERROR("[{}] Port is not in the correct status, got {}", __func__, NodeStatusCodeToString(m_status));
         }
 
-        m_source_data_queue.set_capacity(size);
+        std::lock_guard<std::mutex> lock(m_queue_mutex);
+        m_buffer_capacity = size;
     }
 
-    //! Get the buffer capacity
+    //! Get the buffer capacity (<= 0 means unbounded)
     int64_t get_buffer_capacity() const
     {
-        return m_source_data_queue.capacity();
+        std::lock_guard<std::mutex> lock(m_queue_mutex);
+        return m_buffer_capacity;
     }
 
     //! Get the number of buffered requests
     int64_t get_num_buffered_requests() const
     {
-        return m_source_data_queue.size();
+        std::lock_guard<std::mutex> lock(m_queue_mutex);
+        return static_cast<int64_t>(m_source_data_queue.size());
     }
 
     //! try pop a source data from the queue, return nullptr if no data
     std::shared_ptr<SourceData_t> try_pop_source_data()
     {
         std::shared_ptr<SourceData_t> data;
-        bool success = m_source_data_queue.try_pop(data);
+        bool success = false;
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            if (!m_source_data_queue.empty() && !m_aborting &&
+                m_status.load(std::memory_order_acquire) == NodeStatusCode::STARTED) {
+                data = std::move(m_source_data_queue.front());
+                m_source_data_queue.pop_front();
+                success = true;
+            }
+        }
 #ifdef RDX_ENABLE_PERF_PROFILE
         if (success && data) {
             RDX_PERF_NODE_SCOPE(_perf_node_name());
@@ -282,11 +327,28 @@ class AsyncActionInputPort : public IStartStopProtocol
         return success ? data : nullptr;
     }
 
-    //! pop a source data and wait until one is available
+    /**
+     * @brief Pop a source data item, blocking until one is available or the port aborts/stops.
+     * @return Shared pointer to the oldest queued source data, or nullptr cleanly if aborted,
+     *         stopped, or ROS shuts down. Never throws abort exceptions.
+     */
     std::shared_ptr<SourceData_t> pop_source_data()
     {
         std::shared_ptr<SourceData_t> data;
-        m_source_data_queue.pop(data);
+        {
+            std::unique_lock<std::mutex> lock(m_queue_mutex);
+            while (m_source_data_queue.empty() && !m_aborting &&
+                   m_status.load(std::memory_order_acquire) == NodeStatusCode::STARTED &&
+                   rclcpp::ok()) {
+                m_queue_cv.wait_for(lock, std::chrono::milliseconds(100));
+            }
+            if (m_source_data_queue.empty() || m_aborting ||
+                m_status.load(std::memory_order_acquire) != NodeStatusCode::STARTED) {
+                return nullptr;
+            }
+            data = std::move(m_source_data_queue.front());
+            m_source_data_queue.pop_front();
+        }
 #ifdef RDX_ENABLE_PERF_PROFILE
         if (data) {
             RDX_PERF_NODE_SCOPE(_perf_node_name());
@@ -322,13 +384,12 @@ class AsyncActionInputPort : public IStartStopProtocol
     //! Reset the queue, clear all data and wake up all waiting threads
     void _reset_queue()
     {
-        // wake up all waiting threads
-        m_source_data_queue.abort();
-
-        // pop all data at once until the queue is empty
-        std::shared_ptr<SourceData_t> data;
-        while (m_source_data_queue.try_pop(data)) {
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            m_aborting = true;
+            m_source_data_queue.clear();
         }
+        m_queue_cv.notify_all();
     }
 
     //! Set the status
@@ -362,7 +423,7 @@ class AsyncActionInputPort : public IStartStopProtocol
             ::redoxi_works::perf::to_uuid_array(ActionDataTrait_t::get_source_task_metadata(*goal).source_task_id),
             ::redoxi_works::perf_detail::extract_goal_frame_num(*goal),
             ::redoxi_works::perf::to_uuid_array(to_boost_uuid(uuid)),
-            static_cast<int64_t>(m_source_data_queue.size()));
+            get_num_buffered_requests());
 #endif
 
         RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{} Goal received, is_ping={}", log_prefix, is_ping);
@@ -375,7 +436,13 @@ class AsyncActionInputPort : public IStartStopProtocol
 
         // handle ping signal
         if (is_ping) {
-            bool has_room = m_source_data_queue.size() < m_source_data_queue.capacity();
+            bool has_room = false;
+            {
+                std::lock_guard<std::mutex> lock(m_queue_mutex);
+                has_room = !m_aborting &&
+                           (m_buffer_capacity <= 0 ||
+                            static_cast<int64_t>(m_source_data_queue.size()) < m_buffer_capacity);
+            }
             if (has_room) {
                 return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
             } else {
@@ -404,13 +471,25 @@ class AsyncActionInputPort : public IStartStopProtocol
         source_data->set_goal_handle_promise(std::make_shared<typename SourceData_t::GoalHandlePromise_t>());
 
         // can we push it to the queue?
-        bool enqueued = m_source_data_queue.try_push(source_data);
+        bool enqueued = false;
+        [[maybe_unused]] int64_t queue_size_after = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            if (m_status.load(std::memory_order_acquire) == NodeStatusCode::STARTED &&
+                !m_aborting &&
+                (m_buffer_capacity <= 0 ||
+                 static_cast<int64_t>(m_source_data_queue.size()) < m_buffer_capacity)) {
+                m_source_data_queue.push_back(source_data);
+                enqueued = true;
+            }
+            queue_size_after = static_cast<int64_t>(m_source_data_queue.size());
+        }
 #ifdef RDX_ENABLE_PERF_PROFILE
-        _rdx_perf_in_goal_rx.set_extra(static_cast<int64_t>(m_source_data_queue.size()));
+        _rdx_perf_in_goal_rx.set_extra(queue_size_after);
 #endif
         if (enqueued) {
             // enqueued successfully, set the goal data, and bookkeep the promise
-            RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{} ACCEPTED, Goal enqueued, num goals in the queue={}", log_prefix, m_source_data_queue.size());
+            RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{} ACCEPTED, Goal enqueued, num goals in the queue={}", log_prefix, queue_size_after);
 
             // save to map
             auto key = to_boost_uuid(uuid);
@@ -429,6 +508,9 @@ class AsyncActionInputPort : public IStartStopProtocol
             if (m_on_goal_enqueued_callback) {
                 m_on_goal_enqueued_callback(source_data);
             }
+
+            // wake up one waiting blocking reader
+            m_queue_cv.notify_one();
 
             RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{} ACCEPTED, Goal enqueued, waiting for goal handle", log_prefix);
 
@@ -649,9 +731,13 @@ class AsyncActionInputPort : public IStartStopProtocol
     using SourceDataMap_t = boost::synchronized_value<std::map<boost::uuids::uuid, std::shared_ptr<SourceData_t>>>;
     SourceDataMap_t m_source_data_map;
 #endif
-    // queue for storing source data, ordered
-    using SourceDataQueue_t = tbb::concurrent_bounded_queue<std::shared_ptr<SourceData_t>>;
+    // queue for storing source data, ordered FIFO
+    using SourceDataQueue_t = std::deque<std::shared_ptr<SourceData_t>>;
+    mutable std::mutex m_queue_mutex;
+    std::condition_variable m_queue_cv;
     SourceDataQueue_t m_source_data_queue;
+    int64_t m_buffer_capacity{-1};
+    bool m_aborting{false};
 
 
   protected:

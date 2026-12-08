@@ -134,6 +134,8 @@ class SyncActionSender
     using ActionClient_t = rclcpp_action::Client<ActionType_t>;
     using GoalHandle_t = rclcpp_action::ClientGoalHandle<ActionType_t>;
     using GoalHandleFuture_t = std::shared_future<typename GoalHandle_t::SharedPtr>;
+    using WrappedResult_t = typename GoalHandle_t::WrappedResult;
+    using ResultFuture_t = std::shared_future<WrappedResult_t>;
     using Goal_t = typename ActionType_t::Goal;
     using TimeUnit_t = DurationType;
 
@@ -171,6 +173,14 @@ class SyncActionSender
          * @details Non null if goal is accepted, otherwise nullptr
          */
         typename GoalHandle_t::SharedPtr goal_handle;
+
+        /**
+         * @brief Shared future delivering the terminal wrapped result for an accepted goal.
+         * @details Populated by AsyncActionOutputPort via its up-front SendGoalOptions::result_callback
+         *          promise so callers can consume completion results without issuing a second
+         *          delayed async_get_result() RPC.
+         */
+        std::shared_future<typename GoalHandle_t::WrappedResult> result_future;
     };
 
     // just for consistency
@@ -300,13 +310,15 @@ class SyncActionSender
 #endif
 
         if (timeout == DurationType::zero()) {
-            //! No waiting, send goal without callback and return immediately
+            //! No waiting, send goal and return immediately without blocking for response
 #ifdef RDX_ENABLE_PERF_PROFILE
             ::redoxi_works::perf::PerfProfiler::record_event_with_meta(
                 "out_send_goal_call", _rdx_peer, ::redoxi_works::perf::PerfProfiler::now_ns(), 0,
                 _rdx_msg_uuid, _rdx_source_task_id, _rdx_frame_num, {}, _rdx_approx_bytes);
 #endif
-            auto goal_handle_future = client.async_send_goal(goal);
+            auto goal_handle_future = callbacks.has_value()
+                                          ? client.async_send_goal(goal, *callbacks)
+                                          : client.async_send_goal(goal);
             result.goal_handle_future = goal_handle_future;
             return result;
         }

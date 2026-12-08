@@ -1,39 +1,39 @@
-from enum import Enum
-import json
+from __future__ import annotations
 
-try:
-    from attrs import define, field, asdict
-except ImportError:
-    from attr import define, field, asdict
+import json
+from enum import Enum
+
+from attrs import asdict, define, field
 
 __all__ = [
-    "RedoxiTimeUnit",
-    "DropStrategy",
-    "DeliveryPrecondition",
-    "FramePayloadPolicy",
     "DefaultSettings",
-    "JsonConvertible",
+    "DeliveryPrecondition",
+    "DropStrategy",
+    "FramePayloadPolicy",
     "ImageSize",
+    "JsonConvertible",
+    "RedoxiTimeUnit",
 ]
 
 
 @define(kw_only=True)
 class JsonConvertible:
-    def to_json(self, ignore_none: bool = False, compact: bool = False):
-        """
-        Convert the object to a JSON string.
+    """Mixin for attrs configuration classes convertible to JSON strings."""
 
-        parameters
-        -----------
-        ignore_none: bool, default=True
-            If True, ignore None values in the output JSON.
-        compact: bool, default=True
-            If True, use compact JSON format with no spaces.
+    def to_json(self, ignore_none: bool = False, compact: bool = False) -> str:
+        """Convert the configuration object to a JSON string.
 
-        returns
+        Parameters
+        ----------
+        ignore_none : bool, default=False
+            If ``True``, omit fields whose value is ``None`` from the JSON output.
+        compact : bool, default=False
+            If ``True``, emit compact single-line JSON without extra whitespace.
+
+        Returns
         -------
         str
-            The JSON string representation of the object.
+            JSON string representation of this configuration object.
         """
         if ignore_none:
             data = asdict(self, filter=lambda attr, value: value is not None)
@@ -84,16 +84,57 @@ class FramePayloadPolicy(str, Enum):
 
 @define(kw_only=True)
 class ImageSize(JsonConvertible):
-    """cvSize in OpenCV"""
+    """Image dimensions corresponding to ``cv::Size`` in OpenCV.
+
+    Attributes
+    ----------
+    width : int
+        Image width in pixels, or ``-1`` to keep the input width.
+    height : int
+        Image height in pixels, or ``-1`` to keep the input height.
+    """
 
     width: int = field(default=-1)
     height: int = field(default=-1)
 
-    def is_empty(self):
+    def is_empty(self) -> bool:
+        """Return ``True`` when either width or height is unspecified (``-1``)."""
         return self.width == -1 or self.height == -1
 
 
 class DefaultSettings:
+    """Default timing, retry, queue-capacity, and flow-control settings.
+
+    Attributes
+    ----------
+    time_unit : RedoxiTimeUnit
+        Canonical duration unit for numeric timeouts and intervals (microseconds).
+    step_interval : int
+        Default step loop interval in microseconds.
+    wait_time_between_retry : int
+        Default base retry backoff interval in microseconds.
+    wait_time_retry_response : int
+        Default goal-response timeout in microseconds.
+    number_of_retry : int
+        Default goal send retry count.
+    delivery_precondition : DeliveryPrecondition
+        Default output-port delivery precondition.
+    drop_strategy : DropStrategy
+        Default drop policy when downstream capacity is saturated.
+    frame_payload_policy : FramePayloadPolicy
+        Default policy for outgoing frame pixel payloads.
+    image_encoding : str
+        Default image color encoding string.
+    max_in_flight : int
+        Default per-downstream sliding-window capacity.
+    in_flight_watchdog_timeout : int
+        Default in-flight liveness watchdog timeout in microseconds (10 seconds);
+        values ``<= 0`` disable watchdog slot reclamation.
+    input_buffer_capacity : int
+        Default input-port bounded queue capacity; values ``<= 0`` opt into an
+        unbounded queue.
+    """
+
     time_unit: RedoxiTimeUnit = RedoxiTimeUnit.Microseconds
     step_interval: int = 2500
     wait_time_between_retry: int = 2500
@@ -103,3 +144,6 @@ class DefaultSettings:
     drop_strategy: DropStrategy = DropStrategy.NoDrop
     frame_payload_policy: FramePayloadPolicy = FramePayloadPolicy.Keep
     image_encoding: str = "rgb8"
+    max_in_flight: int = 4
+    in_flight_watchdog_timeout: int = 10_000_000
+    input_buffer_capacity: int = 8

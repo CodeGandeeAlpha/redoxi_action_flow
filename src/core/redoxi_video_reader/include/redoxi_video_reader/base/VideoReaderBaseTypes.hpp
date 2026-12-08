@@ -91,6 +91,13 @@ class RuntimeConfig : public common_nodes::OpenCloseNode::RuntimeConfig_t
     //! delivery policy for frame enqueue request
     RequestPolicy frame_enqueue_policy;
 
+    /**
+     * @brief If true, wait for all pending delivery tasks after every normal frame.
+     * @details Defaults to false so frame reading, resizing, and downstream delivery overlap;
+     *          `Flush` and `Terminate` signals always drain pending requests regardless of this flag.
+     */
+    bool sync_after_each_frame = false;
+
     //! parse from node, the node must be exactly RedoxiVideoReaderBase, not its subclass
     template <typename Node_t>
     requires std::is_same_v<Node_t, RedoxiVideoReaderBase>
@@ -106,7 +113,8 @@ class RuntimeConfig : public common_nodes::OpenCloseNode::RuntimeConfig_t
                          JS_MEMBER(output_image_encoding),
                          JS_MEMBER(publish_to_debug_topic),
                          JS_MEMBER(frame_request_policy),
-                         JS_MEMBER(frame_enqueue_policy));
+                         JS_MEMBER(frame_enqueue_policy),
+                         JS_MEMBER(sync_after_each_frame));
 };
 
 } // namespace redoxi_works::video_readers::base
