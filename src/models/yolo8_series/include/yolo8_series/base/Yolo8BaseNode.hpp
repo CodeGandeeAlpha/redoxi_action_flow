@@ -255,10 +255,9 @@ int Yolo8BaseNode<TModel>::_extract_image(cv::Mat *output,
         return 0;
     }
 
-    //! TODO: currently only support raw image, implement shared memory image extraction later
+    // Zero-copy view into frame_msg storage; caller must keep frame_msg alive across set_input_images()
     image_utils::FrameMediator fm(&frame_msg);
-    fm.to_cv_image_copy(*output);
-    return 0;
+    return fm.to_cv_image_shared(*output);
 }
 
 template <YoloModelConcept TModel>
@@ -352,15 +351,13 @@ int Yolo8BaseNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &
                 _rdx_in_goal.frame_bundle.primary_frame.metadata.frame_num,
                 ::redoxi_works::perf::to_uuid_array(to_boost_uuid(source_data->get_goal_uuid())));
 #endif
-            // extract image
+            // extract image (zero-copy view; source_data keeps frame_msg alive across set_input_images)
             cv::Mat input_image;
-            image_utils::FrameMediator fm(&source_data->get_goal()->frame_bundle.primary_frame);
             int ret_extract_image = 0;
             {
                 RDX_PERF_SCOPE("det_extract_image");
-                ret_extract_image = fm.to_cv_image_copy(input_image);
+                ret_extract_image = _extract_image(&input_image, source_data->get_goal()->frame_bundle.primary_frame);
             }
-            // auto ret_extract_image = _extract_image(&input_image, source_data->get_goal()->frame);
 
             // do inference
             DetectionResult_t det_result;
@@ -395,13 +392,14 @@ int Yolo8BaseNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &
             if (m_impl->pub_visualization && enable_visualization && ret_extract_image == 0) {
                 cv::Mat vis_canvas = input_image.clone();
                 _draw_visualization(vis_canvas, det_result);
-                RDX_INFO_DEV(this, __func__, false, "Publishing visualization with encoding: {}", fm.get_encoding());
+                const auto &encoding = source_data->get_goal()->frame_bundle.primary_frame.metadata.encoding;
+                RDX_INFO_DEV(this, __func__, false, "Publishing visualization with encoding: {}", encoding);
                 // {
                 //     // directly show it
                 //     cv::imshow("vis_canvas", vis_canvas);
                 //     cv::waitKey(0);
                 // }
-                m_impl->pub_visualization->publish(vis_canvas, fm.get_encoding());
+                m_impl->pub_visualization->publish(vis_canvas, encoding);
             }
 
             //! Print probe message
@@ -468,15 +466,14 @@ int Yolo8BaseNode<TModel>::_create_detection_request_handler(const RuntimeConfig
                 ::redoxi_works::perf::to_uuid_array(to_boost_uuid(source_data->get_goal_uuid())));
 #endif
 
-            // Extract image from input data
+            // Extract image from input data (zero-copy view; source_data keeps frame_msg alive across set_input_images)
             cv::Mat input_image;
 
             RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Extracting image from input data", msg_uuid_str);
-            image_utils::FrameMediator fm(&source_data->get_goal()->frame_bundle.primary_frame);
             int ret_extract_image = 0;
             {
                 RDX_PERF_SCOPE("det_extract_image");
-                ret_extract_image = fm.to_cv_image_copy(input_image);
+                ret_extract_image = _extract_image(&input_image, source_data->get_goal()->frame_bundle.primary_frame);
             }
             if (ret_extract_image != 0) {
                 RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Failed to extract image from input data, error code: {}",
@@ -505,13 +502,14 @@ int Yolo8BaseNode<TModel>::_create_detection_request_handler(const RuntimeConfig
             if (m_impl->pub_visualization && enable_visualization) {
                 cv::Mat vis_canvas = input_image.clone();
                 _draw_visualization(vis_canvas, det_result);
-                RDX_INFO_DEV(this, __func__, false, "Publishing visualization with encoding: {}", fm.get_encoding());
+                const auto &encoding = source_data->get_goal()->frame_bundle.primary_frame.metadata.encoding;
+                RDX_INFO_DEV(this, __func__, false, "Publishing visualization with encoding: {}", encoding);
                 // {
                 //     // directly show it
                 //     cv::imshow("vis_canvas", vis_canvas);
                 //     cv::waitKey(0);
                 // }
-                m_impl->pub_visualization->publish(vis_canvas, fm.get_encoding());
+                m_impl->pub_visualization->publish(vis_canvas, encoding);
             }
 
             //! Print probe message

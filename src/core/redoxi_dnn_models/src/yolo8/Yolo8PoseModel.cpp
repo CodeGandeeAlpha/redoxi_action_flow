@@ -63,6 +63,95 @@ const std::vector<std::pair<int, int>> &
     return connections;
 }
 
+namespace
+{
+void apply_pose_nms_and_restore(
+    det_types::SingleImageOutput *output_result,
+    std::vector<det_types::DetectedObject> detections,
+    const PostprocessorConfig &config,
+    const det_types::ImagePreprocessInfo &preprocess_info)
+{
+    det_types::SingleImageOutput final_output;
+    final_output.source_image_size = preprocess_info.source_image_size;
+
+    const float nms_threshold = config.iou_threshold;
+    float conf_threshold = config.conf_threshold;
+    if (conf_threshold < 0.0f) {
+        conf_threshold = 0.0f;
+    }
+
+    if (nms_threshold > 0.0f && !detections.empty()) {
+        //! Convert detections to format needed for NMS
+        std::vector<cv::Rect2d> boxes;
+        std::vector<float> scores;
+        std::vector<int> indices;
+        boxes.reserve(detections.size());
+        scores.reserve(detections.size());
+
+        for (const auto &det : detections) {
+            boxes.emplace_back(det.xywh[0], det.xywh[1], det.xywh[2], det.xywh[3]);
+            scores.push_back(det.score);
+        }
+
+        //! Apply NMS
+        cv::dnn::NMSBoxes(boxes, scores, conf_threshold, nms_threshold, indices);
+
+        //! Keep only detections that passed NMS
+        std::vector<det_types::DetectedObject> filtered_detections;
+        filtered_detections.reserve(indices.size());
+        for (int idx : indices) {
+            filtered_detections.push_back(std::move(detections[idx]));
+        }
+        detections = std::move(filtered_detections);
+    }
+
+    if (!detections.empty()) {
+        // transform all coordinates from model input space to source image space
+        const auto dx_model = -preprocess_info.roi_in_model_input_image.x;
+        const auto dy_model = -preprocess_info.roi_in_model_input_image.y;
+        const auto scale_x = preprocess_info.roi_in_source_image.width /
+                             static_cast<float>(preprocess_info.roi_in_model_input_image.width);
+        const auto scale_y = preprocess_info.roi_in_source_image.height /
+                             static_cast<float>(preprocess_info.roi_in_model_input_image.height);
+        const auto dx_source = preprocess_info.roi_in_source_image.x;
+        const auto dy_source = preprocess_info.roi_in_source_image.y;
+
+        for (auto &det : detections) {
+            det.xywh[0] = (det.xywh[0] + dx_model) * scale_x + dx_source;
+            det.xywh[1] = (det.xywh[1] + dy_model) * scale_y + dy_source;
+            det.xywh[2] *= scale_x;
+            det.xywh[3] *= scale_y;
+
+            // transform keypoints
+            for (auto &kp : det.keypoints) {
+                kp.xy[0] = (kp.xy[0] + dx_model) * scale_x + dx_source;
+                kp.xy[1] = (kp.xy[1] + dy_model) * scale_y + dy_source;
+            }
+        }
+    }
+
+    final_output.objects = std::move(detections);
+    *output_result = std::move(final_output);
+}
+} // namespace
+
+void Postprocessor::postprocess_pose_detections(
+    SingleImageOutput *output_result,
+    std::vector<DetectedObject> detections,
+    const ImagePreprocessInfo &preprocess_info) const
+{
+    if (!output_result) {
+        return;
+    }
+
+    if (!m_config) {
+        throw std::runtime_error("PoseModelPostprocessor config is not set");
+    }
+
+    RDX_PERF_SCOPE("det_postprocess_nms");
+    apply_pose_nms_and_restore(output_result, std::move(detections), *m_config, preprocess_info);
+}
+
 // for a single image
 void PoseModelPostprocessor::postprocess(
     det_types::SingleImageOutput *output_result,
@@ -99,12 +188,7 @@ void PoseModelPostprocessor::postprocess(
     cv::Mat object_data;
     cv::transpose(_object_data, object_data);
 
-    SingleImageOutput final_output;
-    final_output.source_image_size = preprocess_info.source_image_size;
-    //! Log the source image size using RDX_INFO_DEV
-    // RDX_INFO_DEV(nullptr, __func__, false, "Source image size: {}x{}",
-    //              final_output.source_image_size.width, final_output.source_image_size.height);
-    auto &detections = final_output.objects;
+    std::vector<DetectedObject> detections;
 
     for (int64_t obj = 0; obj < num_objects; obj++) {
         //! Get row data for this object
@@ -143,63 +227,7 @@ void PoseModelPostprocessor::postprocess(
         detections.push_back(std::move(det));
     }
 
-    {
-        auto nms_threshold = m_config->iou_threshold;
-        auto conf_threshold = m_config->conf_threshold;
-        if (conf_threshold < 0.0f) {
-            conf_threshold = 0.0f;
-        }
-
-        if (nms_threshold > 0.0f) {
-            //! Convert detections to format needed for NMS
-            std::vector<cv::Rect2d> boxes;
-            std::vector<float> scores;
-            std::vector<int> indices;
-            boxes.reserve(detections.size());
-            scores.reserve(detections.size());
-
-            for (const auto &det : detections) {
-                boxes.emplace_back(det.xywh[0], det.xywh[1], det.xywh[2], det.xywh[3]);
-                scores.push_back(det.score);
-            }
-
-            //! Apply NMS
-            cv::dnn::NMSBoxes(boxes, scores, conf_threshold, nms_threshold, indices);
-
-            //! Keep only detections that passed NMS
-            std::vector<DetectedObject> filtered_detections;
-            filtered_detections.reserve(indices.size());
-            for (int idx : indices) {
-                filtered_detections.push_back(std::move(detections[idx]));
-            }
-            detections = std::move(filtered_detections);
-        }
-    }
-
-    // transform all coordinates from model input space to source image space
-    auto dx_model = -preprocess_info.roi_in_model_input_image.x;
-    auto dy_model = -preprocess_info.roi_in_model_input_image.y;
-    auto scale_x = preprocess_info.roi_in_source_image.width / (float)preprocess_info.roi_in_model_input_image.width;
-    auto scale_y = preprocess_info.roi_in_source_image.height / (float)preprocess_info.roi_in_model_input_image.height;
-    auto dx_source = preprocess_info.roi_in_source_image.x;
-    auto dy_source = preprocess_info.roi_in_source_image.y;
-
-    for (auto &det : detections) {
-        det.xywh[0] = (det.xywh[0] + dx_model) * scale_x + dx_source;
-        det.xywh[1] = (det.xywh[1] + dy_model) * scale_y + dy_source;
-        det.xywh[2] *= scale_x;
-        det.xywh[3] *= scale_y;
-
-        // transform keypoints
-        for (auto &kp : det.keypoints) {
-            kp.xy[0] = (kp.xy[0] + dx_model) * scale_x + dx_source;
-            kp.xy[1] = (kp.xy[1] + dy_model) * scale_y + dy_source;
-        }
-    }
-
-    if (output_result) {
-        *output_result = std::move(final_output);
-    }
+    apply_pose_nms_and_restore(output_result, std::move(detections), *m_config, preprocess_info);
 }
 
 } // namespace redoxi_works::inference::yolo8

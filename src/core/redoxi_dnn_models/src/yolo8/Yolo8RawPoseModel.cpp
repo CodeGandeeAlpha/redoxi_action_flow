@@ -168,7 +168,7 @@ det_types::SingleImageOutput::List Yolo8RawPoseModel::get_output_detections(
         throw std::invalid_argument("Raw pose outputs require a request belonging to the open backend");
     }
     const auto input_hw = image_geometry(m_model_input_info);
-    std::vector<float> decoded;
+    std::vector<DetectedObject> detections;
     {
         RDX_PERF_SCOPE("det_postprocess_decode");
         const auto ports = ordered_heads(input_hw, m_model->get_output_port_infos());
@@ -178,19 +178,91 @@ det_types::SingleImageOutput::List Yolo8RawPoseModel::get_output_detections(
             if (!data || data->get_dtype_str() != "float32" || data->get_shape() != ports[i]->get_shape()) {
                 throw std::invalid_argument("Raw pose output tensor is unavailable or incompatible");
             }
-            data->get_tensor_data(&heads[i].data);
+            if (data->get_tensor_data(&heads[i].data) != 0 || !heads[i].data) {
+                throw std::invalid_argument("Raw pose output tensor is unavailable or incompatible");
+            }
             const auto shape = data->get_shape();
             std::copy(shape.begin(), shape.end(), heads[i].shape.begin());
         }
-        decoded = decode_pose_heads(heads, input_hw);
+
+        const float conf_threshold = config.conf_threshold;
+        if (!(conf_threshold >= 1.0f)) {
+            const bool pass_all = !(conf_threshold > 0.0f);
+            float logit_pre_threshold = -std::numeric_limits<float>::infinity();
+            if (!pass_all) {
+                const double conf_d = static_cast<double>(conf_threshold);
+                const float safety_margin = (conf_threshold < std::numeric_limits<float>::min()) ? 1.0f : 1e-3f;
+                logit_pre_threshold = static_cast<float>(std::log(conf_d / (1.0 - conf_d))) - safety_margin;
+            }
+            detections.reserve(pass_all ? anchor_count(input_hw) : size_t{64});
+
+            for (size_t level = 0; level < 3; ++level) {
+                const int stride = 8 << level;
+                const size_t width = static_cast<size_t>(input_hw[1] / stride);
+                const size_t pixels = static_cast<size_t>(input_hw[0] / stride) * width;
+                const auto *box = heads[3 * level].data;
+                const auto *score = heads[3 * level + 1].data;
+                const auto *pose = heads[3 * level + 2].data;
+                for (size_t pixel = 0; pixel < pixels; ++pixel) {
+                    const float raw_score = score[pixel];
+                    if (!pass_all && raw_score < logit_pre_threshold) {
+                        continue;
+                    }
+                    const float prob = sigmoid(raw_score);
+                    if (!pass_all && !(prob >= conf_threshold)) {
+                        continue;
+                    }
+
+                    std::array<float, 4> distances{};
+                    for (size_t side = 0; side < 4; ++side) {
+                        float maximum = box[(16 * side) * pixels + pixel];
+                        for (size_t bin = 1; bin < 16; ++bin) {
+                            maximum = std::max(maximum, box[(16 * side + bin) * pixels + pixel]);
+                        }
+                        float denominator = 0.0f;
+                        float numerator = 0.0f;
+                        for (size_t bin = 0; bin < 16; ++bin) {
+                            const float weight = std::exp(box[(16 * side + bin) * pixels + pixel] - maximum);
+                            denominator += weight;
+                            numerator += static_cast<float>(bin) * weight;
+                        }
+                        distances[side] = numerator / denominator;
+                    }
+
+                    const float x = static_cast<float>(pixel % width);
+                    const float y = static_cast<float>(pixel / width);
+                    const float x_center = (x + 0.5f + (distances[2] - distances[0]) * 0.5f) * stride;
+                    const float y_center = (y + 0.5f + (distances[3] - distances[1]) * 0.5f) * stride;
+                    const float box_width = (distances[0] + distances[2]) * stride;
+                    const float box_height = (distances[1] + distances[3]) * stride;
+
+                    DetectedObject det;
+                    det.xywh = {x_center - box_width / 2, y_center - box_height / 2, box_width, box_height};
+                    det.score = prob;
+                    det.class_id = PoseModelPostprocessor::HumanClassId;
+                    det.keypoints.resize(17);
+                    for (size_t keypoint = 0; keypoint < 17; ++keypoint) {
+                        const size_t channel = 3 * keypoint;
+                        det.keypoints[keypoint].xy = {
+                            (2 * pose[channel * pixels + pixel] + x) * stride,
+                            (2 * pose[(channel + 1) * pixels + pixel] + y) * stride};
+                        det.keypoints[keypoint].score = sigmoid(pose[(channel + 2) * pixels + pixel]);
+                    }
+                    detections.push_back(std::move(det));
+                }
+            }
+        }
     }
     const auto any_data = model_inout_data->get_any_data(Impl::PreprocessInfoKey);
     if (!any_data) throw std::invalid_argument("Raw pose preprocess information is missing");
     const auto preprocess_info = std::any_cast<ImagePreprocessInfo::List>(*any_data);
+    if (preprocess_info.empty()) {
+        throw std::invalid_argument("Raw pose preprocess information is empty");
+    }
     PoseModelPostprocessor postprocessor;
     postprocessor.init(config);
-    SingleImageOutput::List result;
-    postprocessor.postprocess(&result, decoded.data(), get_model_output_shape(), preprocess_info);
+    SingleImageOutput::List result(1);
+    postprocessor.postprocess_pose_detections(&result[0], std::move(detections), preprocess_info[0]);
     return result;
 }
 } // namespace redoxi_works::inference::yolo8

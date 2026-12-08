@@ -171,6 +171,12 @@ int Yolo8ModelBase::close()
     m_model_input_info.reset();
     m_model_output_info.reset();
     m_init_params.reset();
+    if (m_impl) {
+        std::lock_guard<std::mutex> lock(m_impl->preprocess_mutex);
+        m_impl->configured_input_size = cv::Size(0, 0);
+        m_impl->float_buffer_geometry.valid = false;
+        m_impl->uint8_buffer_geometry.valid = false;
+    }
     return status;
 }
 
@@ -209,8 +215,6 @@ int Yolo8ModelBase::set_input_images(InferenceInOutData::Ptr model_inout_data,
         }
     }
 
-    yolo8::Yolo8Preprocessor preprocessor;
-    yolo8::Yolo8PreprocessorConfig config;
     auto [expected_shape, expected_tensor_format] = get_model_input_shape();
     int64_t expected_batch_size = 0, expected_num_channels = 0, expected_height = 0, expected_width = 0;
     if (expected_tensor_format == inference::TensorFormat::NCHW) {
@@ -226,12 +230,17 @@ int Yolo8ModelBase::set_input_images(InferenceInOutData::Ptr model_inout_data,
     } else {
         RDX_RAISE_ERROR("[f={}] Unsupported tensor format: {}", __func__, tensor_format_to_string(expected_tensor_format));
     }
-    config.model_input_image_size = cv::Size(expected_width, expected_height);
-    preprocessor.init(config);
 
     // the model allows for dynamic batch size? if not, check batch size
     if (expected_batch_size > 0 && (int64_t)images.size() != expected_batch_size) {
         RDX_RAISE_ERROR("Expecting {} images, got {}", expected_batch_size, images.size());
+    }
+    if (images.empty()) {
+        RDX_RAISE_ERROR("No input images provided");
+    }
+    if (expected_num_channels != yolo8::Yolo8Preprocessor::ModelInputNumChannels) {
+        RDX_RAISE_ERROR("Unsupported model input channel count: expected {}, got {}",
+                        yolo8::Yolo8Preprocessor::ModelInputNumChannels, expected_num_channels);
     }
     int64_t batch_size = (int64_t)images.size();
 
@@ -239,41 +248,107 @@ int Yolo8ModelBase::set_input_images(InferenceInOutData::Ptr model_inout_data,
     auto port_tensor_format = expected_tensor_format;
     auto port_dtype = m_model_input_info->get_dtype_str();
     auto port_data = model_inout_data->get_input_port_data(port_name);
+    if (!port_data) {
+        RDX_RAISE_ERROR("Input port data not found for port: {}", port_name);
+    }
 
     // saves the preprocess info for each image
     yolo8::ImagePreprocessInfo::List preprocess_info(batch_size);
 
-    // for each image, do preprocess
-    if (port_dtype == "float32") {
-        std::vector<float> tensor_data(batch_size * expected_num_channels * expected_height * expected_width, 0.0f);
-        preprocessor.preprocess(tensor_data.data(), port_tensor_format, &preprocess_info, images, image_format);
+    const cv::Size model_input_size(static_cast<int>(expected_width), static_cast<int>(expected_height));
+    const cv::Size dst_roi_size = image_utils::compute_resize_to_fit_and_keep_aspect_ratio(
+        images[0].size(), model_input_size);
+    const Impl::TensorBufferGeometry desired_geometry{
+        batch_size,
+        expected_num_channels,
+        expected_height,
+        expected_width,
+        port_tensor_format,
+        dst_roi_size,
+        true};
+    const size_t total_elements =
+        static_cast<size_t>(batch_size) *
+        static_cast<size_t>(expected_num_channels) *
+        static_cast<size_t>(expected_height) *
+        static_cast<size_t>(expected_width);
 
-        // copy the tensor to the model input
-        if (port_tensor_format == inference::TensorFormat::NCHW) {
-            port_data->set_tensor_data(tensor_data.data(), {batch_size, expected_num_channels, expected_height, expected_width});
-        } else if (port_tensor_format == inference::TensorFormat::NHWC) {
-            port_data->set_tensor_data(tensor_data.data(), {batch_size, expected_height, expected_width, expected_num_channels});
-        } else {
-            RDX_RAISE_ERROR("[f={}()] Unsupported tensor format: {}", __func__, tensor_format_to_string(port_tensor_format));
+    {
+        std::lock_guard<std::mutex> lock(m_impl->preprocess_mutex);
+        if (m_impl->configured_input_size != model_input_size) {
+            yolo8::Yolo8PreprocessorConfig config;
+            config.model_input_image_size = model_input_size;
+            m_impl->preprocessor.init(config);
+            m_impl->configured_input_size = model_input_size;
         }
-    } else if (port_dtype == "uint8") {
-        std::vector<uint8_t> tensor_data(batch_size * expected_num_channels * expected_height * expected_width, 0);
-        preprocessor.preprocess(tensor_data.data(), port_tensor_format, &preprocess_info, images, image_format);
 
-        // copy the tensor to the model input
-        if (port_tensor_format == inference::TensorFormat::NCHW) {
-            port_data->set_tensor_data(tensor_data.data(), {batch_size, expected_num_channels, expected_height, expected_width});
-        } else if (port_tensor_format == inference::TensorFormat::NHWC) {
-            port_data->set_tensor_data(tensor_data.data(), {batch_size, expected_height, expected_width, expected_num_channels});
+        // for each image, do preprocess into reusable scratch buffer
+        if (port_dtype == "float32") {
+            const bool padding_already_zero =
+                (m_impl->float_buffer_geometry == desired_geometry) &&
+                (m_impl->float_tensor_buffer.size() == total_elements);
+            if (!padding_already_zero) {
+                m_impl->float_buffer_geometry.valid = false;
+                m_impl->float_tensor_buffer.resize(total_elements);
+            }
+            m_impl->preprocessor.preprocess(
+                m_impl->float_tensor_buffer.data(),
+                port_tensor_format,
+                &preprocess_info,
+                images,
+                image_format,
+                &m_impl->preprocess_scratch,
+                padding_already_zero);
+            m_impl->float_buffer_geometry = desired_geometry;
+
+            // copy the tensor to the model input
+            if (port_tensor_format == inference::TensorFormat::NCHW) {
+                port_data->set_tensor_data(
+                    m_impl->float_tensor_buffer.data(),
+                    {batch_size, expected_num_channels, expected_height, expected_width});
+            } else if (port_tensor_format == inference::TensorFormat::NHWC) {
+                port_data->set_tensor_data(
+                    m_impl->float_tensor_buffer.data(),
+                    {batch_size, expected_height, expected_width, expected_num_channels});
+            } else {
+                RDX_RAISE_ERROR("[f={}()] Unsupported tensor format: {}", __func__, tensor_format_to_string(port_tensor_format));
+            }
+        } else if (port_dtype == "uint8") {
+            const bool padding_already_zero =
+                (m_impl->uint8_buffer_geometry == desired_geometry) &&
+                (m_impl->uint8_tensor_buffer.size() == total_elements);
+            if (!padding_already_zero) {
+                m_impl->uint8_buffer_geometry.valid = false;
+                m_impl->uint8_tensor_buffer.resize(total_elements);
+            }
+            m_impl->preprocessor.preprocess(
+                m_impl->uint8_tensor_buffer.data(),
+                port_tensor_format,
+                &preprocess_info,
+                images,
+                image_format,
+                &m_impl->preprocess_scratch,
+                padding_already_zero);
+            m_impl->uint8_buffer_geometry = desired_geometry;
+
+            // copy the tensor to the model input
+            if (port_tensor_format == inference::TensorFormat::NCHW) {
+                port_data->set_tensor_data(
+                    m_impl->uint8_tensor_buffer.data(),
+                    {batch_size, expected_num_channels, expected_height, expected_width});
+            } else if (port_tensor_format == inference::TensorFormat::NHWC) {
+                port_data->set_tensor_data(
+                    m_impl->uint8_tensor_buffer.data(),
+                    {batch_size, expected_height, expected_width, expected_num_channels});
+            } else {
+                RDX_RAISE_ERROR("[f={}()] Unsupported tensor format: {}", __func__, tensor_format_to_string(port_tensor_format));
+            }
         } else {
-            RDX_RAISE_ERROR("[f={}()] Unsupported tensor format: {}", __func__, tensor_format_to_string(port_tensor_format));
+            RDX_RAISE_ERROR("[f={}()] Unsupported model input dtype: {}", __func__, port_dtype);
         }
-    } else {
-        RDX_RAISE_ERROR("[f={}()] Unsupported model input dtype: {}", __func__, port_dtype);
     }
 
     // attach the preprocess info to the model input
-    auto any_data = std::make_shared<std::any>(preprocess_info);
+    auto any_data = std::make_shared<std::any>(std::move(preprocess_info));
     model_inout_data->set_any_data(Impl::PreprocessInfoKey, any_data);
 
     return 0;
