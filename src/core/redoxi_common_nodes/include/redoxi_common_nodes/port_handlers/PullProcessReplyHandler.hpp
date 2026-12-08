@@ -103,10 +103,10 @@ class PullProcessReplyHandler
         std::shared_ptr<InputGoalHandle_t> goal_handle;
         {
             RDX_PERF_SCOPE("in_goal_handle_wait");
-            goal_handle = input_data->get_goal_handle_future().get();
+            goal_handle = input_data->get_goal_handle();
         }
 #else
-        auto goal_handle = input_data->get_goal_handle_future().get();
+        auto goal_handle = input_data->get_goal_handle();
 #endif
         if (!goal_handle) {
             RDX_INFO_DEV(nullptr, __func__, true, "{}", "Goal handle not found");

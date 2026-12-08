@@ -33,6 +33,7 @@ set(cpp_required_to_link
 
 set(srcfiles
     src/redoxi_common_nodes.cpp
+    src/InProcActionRegistry.cpp
     src/AsyncActionOutputPort.cpp
     src/AsyncActionInputPort.cpp
     src/base_nodes/BaseRosNode.cpp

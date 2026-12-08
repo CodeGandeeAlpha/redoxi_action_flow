@@ -79,9 +79,11 @@ class FrameMediator
     /**
      * @brief Check whether this mediator currently holds accessible pixel data.
      * @details Returns true when backed by a non-empty cv::Mat or by a Frame message with
-     *          non-empty raw_image data or a valid shared-memory token. Returns false for
-     *          metadata-only frames (including frames whose payloads have been detached).
-     * @return True if pixel data is present, false otherwise.
+     *          non-empty raw_image data, a live same-PID "inproc" handle (when
+     *          RDX_ENABLE_INTRA_PROCESS == 1), or a valid external shared-memory token.
+     *          Returns false for metadata-only frames, foreign-PID or expired "inproc"
+     *          tokens, or any "inproc" token when RDX_ENABLE_INTRA_PROCESS == 0.
+     * @return True if accessible pixel data is present, false otherwise.
      */
     bool has_image_data() const noexcept;
 
@@ -112,9 +114,12 @@ class FrameMediator
     cv::Mat to_cv_image_copy(std::optional<std::string> encoding = std::nullopt) const;
 
     /**
-     * @brief Get shared cv::Mat view of the frame, the memory is shared with the frame message
-     * @param cv_image Output cv::Mat image.
-     * @return 0 on success.
+     * @brief Get a zero-copy shared cv::Mat view of the frame.
+     * @details Resolves inline raw_image, live same-PID "inproc" tokens (via InProcFrameStore
+     *          when RDX_ENABLE_INTRA_PROCESS == 1), or external SHM tokens. Returns -1 and an
+     *          empty cv::Mat for foreign-PID, expired, or unsupported (INTRA=0) "inproc" tokens.
+     * @param output Output cv::Mat image view.
+     * @return 0 on success (including empty output for metadata-only frames), non-zero on error.
      * @note Assumes the frame message is valid and the memory is not freed
      */
     int to_cv_image_shared(cv::Mat &output) const;
@@ -128,14 +133,20 @@ class FrameMediator
     cv::Mat to_cv_image_shared() const;
 
     /**
-     * @brief Convert to frame message with optional encoding conversion.
+     * @brief Convert to frame message with optional encoding conversion and storage policy.
+     * @details Under StorageType::InProc (or StorageType::Auto while an InProcLeaseScope or
+     *          inproc_lease_collector is active and RDX_ENABLE_INTRA_PROCESS == 1), emits an
+     *          "inproc" shm_token with empty raw_image and pins/records the lease (preserving
+     *          live same-PID "inproc" tokens with zero pixel copy when encodings match).
+     *          Under StorageType::RosSerialized, materializes inline raw_image bytes and
+     *          clears shm_token and encoded_image (safe when frame_msg aliases the input frame).
+     *          For metadata-only frames (!has_image_data()), preserves metadata (and x_* /
+     *          any_data when constructed from a Frame message) and clears pixel buffers and
+     *          shm_token without zeroing width, height, or encoding.
      * @param frame_msg Output frame message.
      * @param encoding Optional target encoding.
-     * @param storage_options Optional storage options, if not set, use default options.
-     * @return 0 on success.
-     * @note For metadata-only frames (!has_image_data()), preserves metadata (and x_* / any_data
-     *       when constructed from a Frame message) and clears pixel buffers and shm_token without
-     *       zeroing width, height, or encoding.
+     * @param storage_options Optional storage options; defaults to StorageType::Auto.
+     * @return 0 on success, non-zero on failure.
      */
     int to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
                      std::optional<std::string> encoding = std::nullopt,

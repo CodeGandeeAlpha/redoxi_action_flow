@@ -3,6 +3,7 @@
 #include <string>
 #include <chrono>
 #include <numeric>
+#include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 
 namespace redoxi_works
 {

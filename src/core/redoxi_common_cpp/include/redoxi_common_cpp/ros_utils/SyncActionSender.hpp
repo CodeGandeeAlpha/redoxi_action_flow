@@ -181,6 +181,45 @@ class SyncActionSender
          *          delayed async_get_result() RPC.
          */
         std::shared_future<typename GoalHandle_t::WrappedResult> result_future;
+
+        /**
+         * @brief Transport-agnostic goal UUID for an accepted goal.
+         * @details Populated for both intra-process handoffs (where goal_handle is nullptr)
+         *          and ROS 2 DDS sends.
+         */
+        rclcpp_action::GoalUUID goal_id{};
+
+        /**
+         * @brief True when this send was dispatched over the intra-process action registry.
+         */
+        bool is_inproc{false};
+
+        /**
+         * @brief Check whether the downstream accepted the goal across either transport.
+         * @return True if response_code is ACCEPTED and either an intra-process handoff,
+         *         DDS goal handle, or goal handle future was established.
+         */
+        bool accepted() const noexcept
+        {
+            return response_code.has_value() &&
+                   *response_code == ResponseCode_t::ACCEPTED &&
+                   (is_inproc || goal_handle != nullptr || goal_handle_future.valid());
+        }
+
+        /**
+         * @brief Retrieve the goal UUID transport-agnostically.
+         * @return Recorded goal_id if non-zero, otherwise goal_handle->get_goal_id() when present.
+         */
+        rclcpp_action::GoalUUID get_goal_id() const noexcept
+        {
+            if (goal_id != rclcpp_action::GoalUUID{}) {
+                return goal_id;
+            }
+            if (goal_handle) {
+                return goal_handle->get_goal_id();
+            }
+            return rclcpp_action::GoalUUID{};
+        }
     };
 
     // just for consistency
@@ -413,6 +452,7 @@ class SyncActionSender
                         RDX_LOG_DEBUG(nullptr, __func__, "{}goal response received", msg_uuid_str);
                         result.response_code = ActionDownstreamResponse::ACCEPTED;
                         result.goal_handle = goal_handle;
+                        result.goal_id = goal_handle->get_goal_id();
                         return result;
                     } else {
                         RDX_LOG_DEBUG(nullptr, __func__, "{}goal rejected", msg_uuid_str);
@@ -442,6 +482,7 @@ class SyncActionSender
                 RDX_LOG_DEBUG(nullptr, __func__, "{}goal accepted", msg_uuid_str);
                 result.response_code = ActionDownstreamResponse::ACCEPTED;
                 result.goal_handle = goal_handle;
+                result.goal_id = goal_handle->get_goal_id();
                 return result;
             } else {
                 RDX_LOG_DEBUG(nullptr, __func__, "{}goal rejected", msg_uuid_str);

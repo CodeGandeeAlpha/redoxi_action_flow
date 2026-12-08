@@ -14,8 +14,11 @@
 #include <typeinfo>
 #include <utility>
 #include <variant>
+#include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_cpp/image_proc/frame_payload_utils.hpp>
+#include <redoxi_common_cpp/inproc/InProcFrameStore.hpp>
+#include <redoxi_common_cpp/inproc/inproc_token_utils.hpp>
 #include <redoxi_common_nodes/visibility_control.h>
 #include <redoxi_common_nodes/base_nodes/OpenCloseNode.hpp>
 #include <redoxi_common_nodes/driver_nodes/OrderedCompletionBuffer.hpp>
@@ -189,6 +192,9 @@ class CallActionDriverBase : public OpenCloseNode
         CalleeWrappedResult_t wrapped_result;
         typename CalleeTypes::RequestOutputRequest_t callee_request;
         typename CalleeTypes::Downstream_t downstream;
+#if RDX_ENABLE_INTRA_PROCESS
+        std::vector<inproc::InProcFrameLease> frame_leases;
+#endif
 #ifdef RDX_ENABLE_PERF_PROFILE
         int64_t roundtrip_start_ns{0};
         int64_t sent_ack_ns{0};
@@ -208,6 +214,9 @@ class CallActionDriverBase : public OpenCloseNode
         std::atomic<bool> resolved{false};
         typename CalleeTypes::RequestOutputRequest_t callee_request;
         typename CalleeTypes::Downstream_t downstream;
+#if RDX_ENABLE_INTRA_PROCESS
+        std::vector<inproc::InProcFrameLease> frame_leases;
+#endif
 #ifdef RDX_ENABLE_PERF_PROFILE
         int64_t roundtrip_start_ns{0};
         std::atomic<int64_t> sent_ack_ns{0};
@@ -409,6 +418,11 @@ class CallActionDriverBase : public OpenCloseNode
             const bool need_frame_payload = !m_output_port || m_output_port->needs_outgoing_frame_payload();
             slot->callee_request = _clone_callee_request_for_slot(*out_callee_request, need_frame_payload);
             slot->downstream = m_callee_port->get_downstreams().front();
+#if RDX_ENABLE_INTRA_PROCESS
+            // Pin any "inproc" tokens retained on the cloned callee request (including auxiliary_data
+            // original_frame_bundle in cropped Keep mode; empty when Detach stripped the clone).
+            inproc::pin_request_inproc_tokens(slot->callee_request, slot->frame_leases);
+#endif
 #ifdef RDX_ENABLE_PERF_PROFILE
             slot->roundtrip_start_ns = _rdx_req_start_ns;
             slot->msg_uuid = ::redoxi_works::perf::to_uuid_array(out_callee_request->get_source_data().get_uuid());
@@ -443,6 +457,9 @@ class CallActionDriverBase : public OpenCloseNode
                             completion.wrapped_result = wrapped_result;
                             completion.callee_request = std::move(slot->callee_request);
                             completion.downstream = slot->downstream;
+#if RDX_ENABLE_INTRA_PROCESS
+                            completion.frame_leases = std::move(slot->frame_leases);
+#endif
 #ifdef RDX_ENABLE_PERF_PROFILE
                             completion.roundtrip_start_ns = slot->roundtrip_start_ns;
                             completion.sent_ack_ns = slot->sent_ack_ns.load(std::memory_order_acquire);
@@ -801,6 +818,12 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
     }
 
     if (m_output_port) {
+#if RDX_ENABLE_INTRA_PROCESS
+        // Keep an InProcLeaseScope active across callee result conversion + output enqueue so
+        // FrameMediator::to_frame_msg() in Keep mode preserves live "inproc" tokens zero-copy
+        // until m_output_port->push_request() pins them on its DeliveryTask.
+        inproc::InProcLeaseScope emit_lease_scope;
+#endif
         auto ret = _internal_process_callee_result(&response_request, &policy, callee_result, delivery_request, downstream);
         if (ret == 0) {
             RDX_PERF_CTX_SCOPE("output");
@@ -1124,7 +1147,7 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
             }
         }
 
-        if (!send_result.goal_handle) {
+        if (!send_result.accepted()) {
             RDX_INFO_DEV(this, __func__, false,
                          "[msg_uuid={}] Failed to send concurrent callee request, tombstoning sequence",
                          msg_uuid_str);
@@ -1147,8 +1170,8 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
     const auto _rdx_msg_uuid = ::redoxi_works::perf::to_uuid_array(target_data.get_source_data_uuid());
     const auto _rdx_task_id = ::redoxi_works::perf::to_uuid_array(target_data.get_source_task_metadata().source_task_id);
     const int64_t _rdx_frame_num = ::redoxi_works::perf_detail::extract_goal_frame_num(target_data.get_goal());
-    const auto _rdx_goal_uuid = send_result.goal_handle
-                                    ? ::redoxi_works::perf::to_uuid_array(to_boost_uuid(send_result.goal_handle->get_goal_id()))
+    const auto _rdx_goal_uuid = send_result.accepted()
+                                    ? ::redoxi_works::perf::to_uuid_array(to_boost_uuid(send_result.get_goal_id()))
                                     : std::array<uint8_t, 16>{};
     RDX_PERF_CTX_SCOPE(_rdx_ds_name.c_str(), _rdx_msg_uuid, _rdx_task_id, _rdx_frame_num, _rdx_goal_uuid);
     int64_t _rdx_roundtrip_start_ns = 0;
@@ -1162,38 +1185,43 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
     }
 #endif
 
-    if (send_result.goal_handle) {
-        auto goal_handle = send_result.goal_handle;
-        if (goal_handle) {
-            auto result = [&]() {
-                RDX_PERF_SCOPE("callee_get_result");
-                auto result_fut = send_result.result_future.valid()
-                                      ? send_result.result_future
-                                      : downstream.get_action_client()->async_get_result(goal_handle);
-                while (true) {
-                    if (m_concurrent_aborting.load(std::memory_order_acquire) || !rclcpp::ok()) {
-                        CalleeWrappedResult_t aborted{};
-                        aborted.code = rclcpp_action::ResultCode::ABORTED;
-                        return aborted;
-                    }
-                    if (result_fut.wait_for(std::chrono::milliseconds(50)) == std::future_status::ready) {
-                        return result_fut.get();
-                    }
-                    if (m_callee_port) {
-                        m_callee_port->check_in_flight_watchdogs(false);
-                    }
-                }
-            }();
-
-            if (result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result) {
-                RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Got request result, sending to output port", msg_uuid_str);
-                _emit_callee_result_to_output(result.result, delivery_request, downstream);
-            } else {
-                RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Failed to retrieve request result", msg_uuid_str);
+    if (send_result.accepted()) {
+        auto result = [&]() {
+            RDX_PERF_SCOPE("callee_get_result");
+            auto result_fut = send_result.result_future;
+#if RDX_ENABLE_INTER_PROCESS
+            if (!result_fut.valid() && send_result.goal_handle && downstream.get_action_client()) {
+                result_fut = downstream.get_action_client()->async_get_result(send_result.goal_handle);
             }
+#endif
+            if (!result_fut.valid()) {
+                CalleeWrappedResult_t aborted{};
+                aborted.code = rclcpp_action::ResultCode::ABORTED;
+                return aborted;
+            }
+            while (true) {
+                if (m_concurrent_aborting.load(std::memory_order_acquire) || !rclcpp::ok()) {
+                    CalleeWrappedResult_t aborted{};
+                    aborted.code = rclcpp_action::ResultCode::ABORTED;
+                    return aborted;
+                }
+                if (result_fut.wait_for(std::chrono::milliseconds(50)) == std::future_status::ready) {
+                    return result_fut.get();
+                }
+                if (m_callee_port) {
+                    m_callee_port->check_in_flight_watchdogs(false);
+                }
+            }
+        }();
+
+        if (result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result) {
+            RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Got request result, sending to output port", msg_uuid_str);
+            _emit_callee_result_to_output(result.result, delivery_request, downstream);
         } else {
-            RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Failed to get goal handle for request", msg_uuid_str);
+            RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Failed to retrieve request result", msg_uuid_str);
         }
+    } else {
+        RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Failed to get accepted goal for request", msg_uuid_str);
     }
 
 #ifdef RDX_ENABLE_PERF_PROFILE

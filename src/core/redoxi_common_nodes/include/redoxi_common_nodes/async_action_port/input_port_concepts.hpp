@@ -1,6 +1,7 @@
 #pragma once
 
 #include <redoxi_common_cpp/common_concepts.hpp>
+#include <redoxi_common_nodes/async_action_port/PortServerGoalHandle.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <redoxi_public_msgs/action/process_frame.hpp>
 
@@ -23,9 +24,11 @@ using _SampleTimeUnit = std::chrono::microseconds;
  * - It defines an ActionType_t that satisfies the RosActionConcept, representing the action associated
  *   with the source data.
  * - It defines a Goal_t that matches the Goal type within the ActionType_t.
- * - It defines a GoalHandle_t that matches the ServerGoalHandle type for the ActionType_t.
+ * - It defines a GoalHandle_t that matches PortServerGoalHandle<ActionType_t> (transport-agnostic
+ *   server goal handle supporting both in-process and ROS 2 DDS goals).
  * - It defines a GoalHandlePromise_t that matches a promise of a shared pointer to a GoalHandle_t.
- * - It provides methods to get the goal UUID, the goal itself, the goal handle future, and the goal handle promise.
+ * - It provides methods to get the goal UUID, the goal itself, the goal handle directly (fast path),
+ *   the goal handle future, and the goal handle promise.
  */
 template <typename T>
 concept ReceiveSourceDataConcept = requires(T t)
@@ -41,9 +44,9 @@ concept ReceiveSourceDataConcept = requires(T t)
     typename T::Goal_t;
     requires std::same_as<typename T::Goal_t, typename T::ActionType_t::Goal>;
 
-    //! The goal handle type must match the action goal handle type
+    //! The goal handle type must match the transport-agnostic PortServerGoalHandle type
     typename T::GoalHandle_t;
-    requires std::same_as<typename T::GoalHandle_t, rclcpp_action::ServerGoalHandle<typename T::ActionType_t>>;
+    requires std::same_as<typename T::GoalHandle_t, PortServerGoalHandle<typename T::ActionType_t>>;
 
     //! The goal promise type must match the action goal handle type
     typename T::GoalHandlePromise_t;
@@ -58,6 +61,11 @@ concept ReceiveSourceDataConcept = requires(T t)
     {
         std::declval<const T &>().get_goal()
         } -> std::same_as<const typename T::Goal_t *>;
+
+    //! Must have zero-promise fast-path method to get goal handle directly
+    {
+        std::declval<const T &>().get_goal_handle()
+        } -> std::same_as<std::shared_ptr<typename T::GoalHandle_t>>;
 
     //! Must have method to get goal handle future
     {
@@ -76,7 +84,7 @@ class _SampleReceiveSourceData
   public:
     using ActionType_t = _SampleAction;
     using Goal_t = typename ActionType_t::Goal;
-    using GoalHandle_t = rclcpp_action::ServerGoalHandle<ActionType_t>;
+    using GoalHandle_t = PortServerGoalHandle<ActionType_t>;
     using GoalHandlePromise_t = std::promise<std::shared_ptr<GoalHandle_t>>;
 
     //! Get goal uuid
@@ -91,8 +99,14 @@ class _SampleReceiveSourceData
         return nullptr;
     }
 
+    //! Get goal handle directly
+    std::shared_ptr<GoalHandle_t> get_goal_handle() const
+    {
+        return nullptr;
+    }
+
     //! Get goal handle future
-    std::shared_future<std::shared_ptr<GoalHandle_t>> get_goal_handle_future()
+    std::shared_future<std::shared_ptr<GoalHandle_t>> get_goal_handle_future() const
     {
         return std::shared_future<std::shared_ptr<GoalHandle_t>>{};
     }

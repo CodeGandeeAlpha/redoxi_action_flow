@@ -1,8 +1,12 @@
+#include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_nodes/visibility_control.h>
 #include <redoxi_shared_memory/SharedMemoryClient.hpp>
 #include <redoxi_shared_memory/SharedMemoryFactory.hpp>
 #include <redoxi_common_cpp/image_proc/FrameMediator.hpp>
+#if RDX_ENABLE_INTRA_PROCESS
+#include <redoxi_common_cpp/inproc/InProcFramePool.hpp>
+#endif
 #include <redoxi_common_cpp/redoxi_ros_util.hpp>
 #include <cv_bridge/cv_bridge.hpp>
 #include <json_struct/json_struct.h>
@@ -224,17 +228,25 @@ int RedoxiVideoReaderBase::_update_runtime_config(std::shared_ptr<RootRuntimeCon
             return;
         }
 
-        cv::Mat resized_image;
+        cv::Size target_size;
         if (output_image_size.width > 0 && output_image_size.height > 0) {
-            cv::resize(image, resized_image, output_image_size);
+            target_size = output_image_size;
         } else if (output_image_size.width > 0) {
             int new_height = static_cast<int>(original_height * (static_cast<double>(output_image_size.width) / original_width));
             new_height = std::max(1, new_height);
-            cv::resize(image, resized_image, cv::Size(output_image_size.width, new_height));
+            target_size = cv::Size(output_image_size.width, new_height);
         } else if (output_image_size.height > 0) {
             int new_width = static_cast<int>(original_width * (static_cast<double>(output_image_size.height) / original_height));
             new_width = std::max(1, new_width);
-            cv::resize(image, resized_image, cv::Size(new_width, output_image_size.height));
+            target_size = cv::Size(new_width, output_image_size.height);
+        }
+
+        cv::Mat resized_image;
+        if (target_size.width > 0 && target_size.height > 0) {
+#if RDX_ENABLE_INTRA_PROCESS
+            resized_image = inproc::InProcFramePool::instance().acquire_mat(target_size, image.type());
+#endif
+            cv::resize(image, resized_image, target_size);
         }
 
         SourceData_t::FrameData_t frame_data;

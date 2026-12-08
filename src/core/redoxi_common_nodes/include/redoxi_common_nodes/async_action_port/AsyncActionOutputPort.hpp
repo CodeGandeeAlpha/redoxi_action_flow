@@ -21,12 +21,17 @@
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 
+#include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_cpp/image_proc/frame_payload_utils.hpp>
+#include <redoxi_common_cpp/inproc/InProcFrameStore.hpp>
+#include <redoxi_common_cpp/inproc/inproc_token_utils.hpp>
 #include <redoxi_common_cpp/ros_utils/SyncActionSender.hpp>
 
 #include <redoxi_common_nodes/redoxi_common_nodes.hpp>
 #include <redoxi_common_nodes/async_action_port/AsyncActionOutputTypes.hpp>
+#include <redoxi_common_nodes/async_action_port/InProcActionRegistry.hpp>
+#include <redoxi_common_nodes/async_action_port/PortServerGoalHandle.hpp>
 // #include <redoxi_common_nodes/image_ports/ImageOutputPortSpec.hpp>
 
 namespace redoxi_works
@@ -96,9 +101,31 @@ class AsyncActionOutputPort : public IStartStopProtocol
         std::atomic<bool> completed{false};
         std::chrono::steady_clock::time_point sent_at{std::chrono::steady_clock::now()};
         typename GoalHandle_t::SharedPtr goal_handle;
+        rclcpp_action::GoalUUID goal_id{};
+        bool is_inproc{false};
+#if RDX_ENABLE_INTRA_PROCESS
+        std::weak_ptr<inproc::InProcGoalState<ActionType_t>> inproc_goal_state;
+        std::weak_ptr<inproc::InProcActionEndpoint<ActionType_t>> inproc_endpoint;
+        std::vector<inproc::InProcFrameLease> frame_leases;
+#endif
         std::shared_ptr<ResultPromise_t> result_promise;
         ResultCallback_t user_result_callback;
     };
+
+    struct QueuedDeliveryItem {
+        DeliveryTask_t task;
+#if RDX_ENABLE_INTRA_PROCESS
+        std::vector<inproc::InProcFrameLease> pinned_leases;
+#endif
+    };
+
+#if RDX_ENABLE_INTRA_PROCESS
+    struct DownstreamBindingState {
+        std::string resolved_action_name;
+        uint64_t cached_epoch{0};
+        std::weak_ptr<inproc::InProcActionEndpoint<ActionType_t>> cached_endpoint;
+    };
+#endif
 
     struct DownstreamWindowState {
         int64_t max_in_flight{4};
@@ -158,11 +185,26 @@ class AsyncActionOutputPort : public IStartStopProtocol
             return false;
         }
 
-        // first time check if all downstreams are ready (action servers started)
+        // first time check if all downstreams are ready (action servers / in-proc endpoints registered)
         if (!m_checked_downstreams_online) {
+            _ensure_downstream_bindings_initialized();
             RDX_INFO_DEV(m_node_logger, __func__, false, "Waiting for all {} downstreams to be online...", m_downstreams.size());
-            for (auto &ds : m_downstreams) {
+            for (size_t i = 0; i < m_downstreams.size(); ++i) {
+                auto &ds = m_downstreams[i];
                 RDX_INFO_DEV(m_node_logger, __func__, false, "Connecting to downstream '{}'...", ds.get_downstream_spec().get_action_name());
+#if RDX_ENABLE_INTRA_PROCESS && !RDX_ENABLE_INTER_PROCESS
+                const std::string resolved_name = _get_downstream_resolved_action_name(i);
+                auto should_abort = [this]() { return this->_is_aborting_or_shutting_down(); };
+                while (!inproc::InProcActionRegistry::instance().template wait_for_endpoint<ActionType_t>(
+                    resolved_name, std::chrono::milliseconds(50), should_abort)) {
+                    if (_is_aborting_or_shutting_down()) {
+                        RDX_LOG_WARN(m_node_logger, __func__, false,
+                                     "Aborted waiting for in-process downstream '{}' (resolved '{}') to come online",
+                                     ds.get_downstream_spec().get_action_name(), resolved_name);
+                        return false;
+                    }
+                }
+#elif !RDX_ENABLE_INTRA_PROCESS && RDX_ENABLE_INTER_PROCESS
                 auto client = ds.get_action_client();
 
                 // not even has a client?
@@ -179,19 +221,58 @@ class AsyncActionOutputPort : public IStartStopProtocol
                         return false;
                     }
                 }
+#else
+                // Hybrid mode: accept either a co-located in-process endpoint or an external DDS server.
+                const std::string resolved_name = _get_downstream_resolved_action_name(i);
+                auto client = ds.get_action_client();
+                auto should_abort = [this]() { return this->_is_aborting_or_shutting_down(); };
+                while (true) {
+                    if (_resolve_inproc_endpoint(i) != nullptr) {
+                        break;
+                    }
+                    if (client != nullptr && client->action_server_is_ready()) {
+                        (void)_resolve_inproc_endpoint(i);
+                        break;
+                    }
+                    if (_is_aborting_or_shutting_down()) {
+                        RDX_LOG_WARN(m_node_logger, __func__, false,
+                                     "Aborted waiting for downstream '{}' to come online",
+                                     ds.get_downstream_spec().get_action_name());
+                        return false;
+                    }
+                    if (inproc::InProcActionRegistry::instance().template wait_for_endpoint<ActionType_t>(
+                            resolved_name, std::chrono::milliseconds(10), should_abort)) {
+                        break;
+                    }
+                    if (_is_aborting_or_shutting_down()) {
+                        RDX_LOG_WARN(m_node_logger, __func__, false,
+                                     "Aborted waiting for downstream '{}' to come online",
+                                     ds.get_downstream_spec().get_action_name());
+                        return false;
+                    }
+                    if (client != nullptr && client->wait_for_action_server(std::chrono::milliseconds(10))) {
+                        break;
+                    }
+                }
+#endif
             }
             m_checked_downstreams_online = true;
         }
 
-        DeliveryTask_t task;
-        _create_frame_delivery_task(request, task);
+        QueuedDeliveryItem item;
+        _create_frame_delivery_task(request, item.task);
+#if RDX_ENABLE_INTRA_PROCESS
+        // Pin any "inproc" tokens referenced by the request BEFORE try_push_request() returns
+        // (and therefore before upstream PullProcessSendHandler calls succeed() on the source goal).
+        inproc::pin_request_inproc_tokens(request, item.pinned_leases);
+#endif
         {
             std::lock_guard<std::mutex> lock(m_queue_mutex);
             if (!m_worker_running || m_worker_stop_requested || _is_aborting_or_shutting_down() ||
                 m_delivery_queue.size() >= m_delivery_queue_capacity) {
                 return false;
             }
-            m_delivery_queue.push_back(std::move(task));
+            m_delivery_queue.push_back(std::move(item));
         }
         m_queue_not_empty_cv.notify_one();
         return true;
@@ -354,13 +435,15 @@ class AsyncActionOutputPort : public IStartStopProtocol
             m_window_state->stopping.store(true, std::memory_order_release);
         }
         m_window_state->cv.notify_all();
+        std::deque<QueuedDeliveryItem> drained_queue;
         {
             std::lock_guard<std::mutex> lock(m_queue_mutex);
-            m_delivery_queue.clear();
+            drained_queue.swap(m_delivery_queue);
         }
         m_queue_not_empty_cv.notify_all();
         m_queue_not_full_cv.notify_all();
         m_queue_drained_cv.notify_all();
+        drained_queue.clear();
     }
 
     /**
@@ -443,6 +526,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
         // initialize per-downstream sliding-window tracking state
         _init_downstream_windows();
+
+        // initialize per-downstream in-process registry binding cache
+        _init_downstream_bindings();
 
         // cache downstream frame payload policies
         _refresh_downstream_payload_policies();
@@ -930,6 +1016,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
             if (pub != nullptr) {
                 typename TargetData_t::PubDataMsgType_t target_pub_msg;
                 if (target_data->to_publish_data(target_pub_msg) == 0) {
+#if RDX_ENABLE_INTRA_PROCESS
+                    inproc::materialize_goal_inproc_frames(target_pub_msg);
+#endif
                     pub->publish(target_pub_msg);
                 }
             }
@@ -1182,10 +1271,51 @@ class AsyncActionOutputPort : public IStartStopProtocol
         // create target delivery data
         const bool pure_detach = m_has_detach_downstream && !needs_outgoing_frame_payload();
         TargetData_t target_data;
+#if RDX_ENABLE_INTRA_PROCESS
+        _ensure_downstream_bindings_initialized();
+        using EndpointPtr_t = std::shared_ptr<inproc::InProcActionEndpoint<ActionType_t>>;
+        std::vector<EndpointPtr_t> resolved_endpoints(m_downstreams.size());
+        bool has_inproc_keep = false;
+        bool has_dds_keep = false;
+        size_t inproc_keep_count = 0;
+        for (size_t i = 0; i < m_downstreams.size(); ++i) {
+            resolved_endpoints[i] = _resolve_inproc_endpoint(i);
+            const bool is_keep =
+                (m_downstreams[i].get_downstream_spec().get_frame_payload_policy() != FramePayloadPolicy::Detach);
+            if (is_keep) {
+                if (resolved_endpoints[i] != nullptr) {
+                    has_inproc_keep = true;
+                    ++inproc_keep_count;
+                } else {
+                    has_dds_keep = true;
+                }
+            }
+        }
+
+        std::vector<inproc::InProcFrameLease> task_inproc_leases;
+        if (!pure_detach && has_inproc_keep) {
+            inproc::InProcLeaseScope lease_scope;
+            _create_target_data_with_policy(
+                target_data, task.get_request(), FramePayloadPolicy::Keep);
+            task_inproc_leases = lease_scope.take_leases();
+            // Also pin any pre-existing "inproc" tokens copied directly without FrameMediator::to_frame_msg()
+            // (e.g., DocumentOutputSpec and GetTrackTargetsOutputSpec struct copies).
+            inproc::pin_goal_inproc_tokens(target_data.get_goal(), task_inproc_leases);
+        } else {
+            _create_target_data_with_policy(
+                target_data,
+                task.get_request(),
+                pure_detach ? FramePayloadPolicy::Detach : FramePayloadPolicy::Keep);
+            if (!pure_detach) {
+                inproc::pin_goal_inproc_tokens(target_data.get_goal(), task_inproc_leases);
+            }
+        }
+#else
         _create_target_data_with_policy(
             target_data,
             task.get_request(),
             pure_detach ? FramePayloadPolicy::Detach : FramePayloadPolicy::Keep);
+#endif
 #ifdef RDX_ENABLE_PERF_PROFILE
         const int64_t _rdx_target_fn = ::redoxi_works::perf_detail::extract_goal_frame_num(target_data.get_goal());
         if (_rdx_target_fn >= 0) {
@@ -1199,6 +1329,11 @@ class AsyncActionOutputPort : public IStartStopProtocol
             if (ret != 0) {
                 RDX_LOG_WARN(m_node_logger, __func__, "{}", "on_deliver_before callback failed");
             }
+#if RDX_ENABLE_INTRA_PROCESS
+            if (!pure_detach) {
+                inproc::pin_goal_inproc_tokens(target_data.get_goal(), task_inproc_leases);
+            }
+#endif
         }
 
         // publish data message
@@ -1236,12 +1371,31 @@ class AsyncActionOutputPort : public IStartStopProtocol
                     } -> std::convertible_to<int>;
                 };
             std::optional<TargetData_t> detached_target_data;
+#if RDX_ENABLE_INTRA_PROCESS
+            std::optional<TargetData_t> dds_target_data;
+            bool dds_materialized_in_place = false;
+            std::shared_ptr<const typename ActionType_t::Goal> shared_inproc_keep_goal;
+            std::shared_ptr<const typename ActionType_t::Goal> shared_inproc_detach_goal;
+            static const std::vector<inproc::InProcFrameLease> kEmptyLeases;
+            const bool can_move_keep_goal =
+                !pure_detach &&
+                has_inproc_keep &&
+                !has_dds_keep &&
+                !m_has_detach_downstream &&
+                inproc_keep_count == 1 &&
+                !m_cb_on_deliver_to_downstream_finish &&
+                !m_cb_on_deliver_task_finish &&
+                !get_publish_to_debug_topic();
+#endif
 
             // deliver to all downstreams, if any delivery succeeds, the result is regarded as success
-            for (auto &ds : m_downstreams) {
+            for (size_t ds_idx = 0; ds_idx < m_downstreams.size(); ++ds_idx) {
+                auto &ds = m_downstreams[ds_idx];
+                const bool ds_is_detach =
+                    (ds.get_downstream_spec().get_frame_payload_policy() == FramePayloadPolicy::Detach);
+
                 TargetData_t *ds_target_ptr = &target_data;
-                if (!pure_detach &&
-                    ds.get_downstream_spec().get_frame_payload_policy() == FramePayloadPolicy::Detach) {
+                if (!pure_detach && ds_is_detach) {
                     if (!detached_target_data.has_value()) {
                         if constexpr (kHasPolicyAwareConversion) {
                             if (!m_cb_on_deliver_task_begin) {
@@ -1260,11 +1414,58 @@ class AsyncActionOutputPort : public IStartStopProtocol
                     ds_target_ptr = &detached_target_data.value();
                 }
 
+#if RDX_ENABLE_INTRA_PROCESS
+                std::shared_ptr<const typename ActionType_t::Goal> ds_inproc_goal;
+                const std::vector<inproc::InProcFrameLease> *ds_inproc_leases = &kEmptyLeases;
+
+                if (pure_detach || ds_is_detach) {
+                    if (resolved_endpoints[ds_idx] != nullptr) {
+                        if (!shared_inproc_detach_goal) {
+                            shared_inproc_detach_goal =
+                                std::make_shared<typename ActionType_t::Goal>(ds_target_ptr->get_goal());
+                        }
+                        ds_inproc_goal = shared_inproc_detach_goal;
+                    }
+                } else if (resolved_endpoints[ds_idx] != nullptr) {
+                    if (!shared_inproc_keep_goal) {
+                        if (can_move_keep_goal) {
+                            shared_inproc_keep_goal =
+                                std::make_shared<typename ActionType_t::Goal>(std::move(target_data.get_goal()));
+                        } else {
+                            shared_inproc_keep_goal =
+                                std::make_shared<typename ActionType_t::Goal>(target_data.get_goal());
+                        }
+                    }
+                    ds_inproc_goal = shared_inproc_keep_goal;
+                    ds_inproc_leases = &task_inproc_leases;
+                } else {
+                    ds_inproc_leases = nullptr;
+                    // External DDS Keep downstream: lazily materialize any "inproc" tokens into inline raw_image.
+                    if (has_inproc_keep) {
+                        if (!dds_target_data.has_value()) {
+                            dds_target_data.emplace(target_data);
+                            inproc::materialize_goal_inproc_frames(dds_target_data->get_goal());
+                        }
+                        ds_target_ptr = &dds_target_data.value();
+                    } else if (!dds_materialized_in_place &&
+                               inproc::goal_has_inproc_tokens(target_data.get_goal())) {
+                        inproc::materialize_goal_inproc_frames(target_data.get_goal());
+                        dds_materialized_in_place = true;
+                    }
+                }
+#endif
+
                 SendResult_t result_for_ds;
+#if RDX_ENABLE_INTRA_PROCESS
+                auto ret = _deliver_data_with_retry_impl(
+                    &result_for_ds, *ds_target_ptr, ds, task.get_request(), request_delivery_policy,
+                    ds_idx, ds_inproc_goal, ds_inproc_leases);
+#else
                 auto ret = _deliver_data_with_retry(&result_for_ds, *ds_target_ptr,
                                                     ds, task.get_request(), request_delivery_policy);
+#endif
 
-                // notify the callback
+                // notify the callback (task_inproc_leases remain pinned across this callback)
                 if (m_cb_on_deliver_to_downstream_finish) {
                     m_cb_on_deliver_to_downstream_finish(*ds_target_ptr, result_for_ds, task.get_request(), ds);
                 }
@@ -1306,12 +1507,47 @@ class AsyncActionOutputPort : public IStartStopProtocol
                                  const DeliveryRequest_t &request,
                                  const DeliveryPolicy_t *prefer_delivery_policy = nullptr)
     {
+#if RDX_ENABLE_INTRA_PROCESS
+        return _deliver_data_with_retry_impl(
+            output_result, target_data, ds, request, prefer_delivery_policy,
+            _find_downstream_index(ds), nullptr, nullptr);
+#else
+        return _deliver_data_with_retry_impl(
+            output_result, target_data, ds, request, prefer_delivery_policy,
+            _find_downstream_index(ds));
+#endif
+    }
+
+    //! Internal delivery loop supporting both direct intra-process dispatch and ROS 2 DDS fallback
+    int _deliver_data_with_retry_impl(
+        SendResult_t *output_result,
+        TargetData_t &target_data,
+        const Downstream_t &ds,
+        const DeliveryRequest_t &request,
+        const DeliveryPolicy_t *prefer_delivery_policy,
+        std::optional<size_t> ds_idx
+#if RDX_ENABLE_INTRA_PROCESS
+        ,
+        const std::shared_ptr<const typename ActionType_t::Goal> &prebuilt_inproc_goal,
+        const std::vector<inproc::InProcFrameLease> *prebound_inproc_leases
+#endif
+    )
+    {
         //! Set up retry strategy
         int64_t attempts = 0;
         int64_t consecutive_rejects = 0;
+#ifndef RDX_DISABLE_DEBUG
+#    if RDX_ENABLE_INTRA_PROCESS
+        auto msg_uuid = prebuilt_inproc_goal
+                            ? ActionDataTrait_t::get_uuid(*prebuilt_inproc_goal)
+                            : target_data.get_source_data_uuid();
+#    else
+        auto msg_uuid = target_data.get_source_data_uuid();
+#    endif
         RDX_LOG_DEBUG(m_node_logger, __func__, "[msg_uuid={}] Delivering data to downstream {}",
-                      boost::uuids::to_string(target_data.get_source_data_uuid()),
+                      boost::uuids::to_string(msg_uuid),
                       ds.get_downstream_spec().get_name());
+#endif
 
         //! use the preferred delivery policy if provided, otherwise use the downstream's delivery policy
         const DeliveryPolicy_t &ds_policy = ds.get_downstream_spec().get_delivery_policy();
@@ -1325,10 +1561,6 @@ class AsyncActionOutputPort : public IStartStopProtocol
         const auto max_attempts = retry_policy.get_number_of_retry(true).value() + 1; // +1 for the first attempt
         const auto timeout_each_attempt = retry_policy.get_wait_time_retry_response(true).value();
         const auto interval_between_attempts = retry_policy.get_wait_time_between_retry(true).value();
-        const auto ds_idx = _find_downstream_index(ds);
-#ifndef RDX_DISABLE_DEBUG
-        auto msg_uuid = target_data.get_source_data_uuid();
-#endif
 
         // deliver until max attempts reached, or until success when no drop is required
         RDX_INFO_DEV(m_node_logger, __func__,
@@ -1336,33 +1568,52 @@ class AsyncActionOutputPort : public IStartStopProtocol
                      ds.get_downstream_spec().get_name(), max_attempts,
                      timeout_each_attempt.count(), interval_between_attempts.count());
 
-        // in case of timeout, wait again until we get a definite response or port aborts/shuts down
+        // In case of timeout, break out on abort/shutdown, co-located in-proc peer arrival,
+        // or dead/restarting DDS server so the outer retry loop can re-resolve cleanly.
         SendTimeoutCallback_t timeout_callback =
+            [this
 #ifndef RDX_DISABLE_DEBUG
-            [this, msg_uuid, &ds](const typename SyncActionSender_t::Goal_t &goal,
-#else
-            [this](const typename SyncActionSender_t::Goal_t &goal,
+             ,
+             msg_uuid,
+             &ds
 #endif
-                                  typename SyncActionSender_t::ActionClient_t &client,
-                                  TimeUnit_t time_waited,
-                                  typename SyncActionSender_t::GoalHandleFuture_t &goal_handle_future) {
+#if RDX_ENABLE_INTRA_PROCESS
+             ,
+             ds_idx
+#endif
+        ](const typename SyncActionSender_t::Goal_t &goal,
+          typename SyncActionSender_t::ActionClient_t &client,
+          TimeUnit_t time_waited,
+          typename SyncActionSender_t::GoalHandleFuture_t &goal_handle_future) {
                 (void)goal;
-                (void)client;
                 (void)time_waited;
                 (void)goal_handle_future;
-                if (!_is_aborting_or_shutting_down()) {
-                    RDX_INFO_DEV(m_node_logger, __func__,
-                                 "[msg_uuid={}] Timeout after waiting for {} {} for downstream {}, do it again",
-                                 boost::uuids::to_string(msg_uuid), time_waited.count(),
-                                 _get_time_unit_name<TimeUnit_t>(), ds.get_downstream_spec().get_name());
-                    return ActionAfterTimeout::WaitAgain;
-                } else {
+                if (_is_aborting_or_shutting_down()) {
                     RDX_INFO_DEV(m_node_logger, __func__,
                                  "[msg_uuid={}] Timeout after waiting for {} {} for downstream {}, port stopping or ros2 shutting down, do nothing",
                                  boost::uuids::to_string(msg_uuid), time_waited.count(),
                                  _get_time_unit_name<TimeUnit_t>(), ds.get_downstream_spec().get_name());
                     return ActionAfterTimeout::NoAction;
                 }
+#if RDX_ENABLE_INTRA_PROCESS
+                if (ds_idx.has_value() && _resolve_inproc_endpoint(*ds_idx) != nullptr) {
+                    RDX_INFO_DEV(m_node_logger, __func__,
+                                 "[msg_uuid={}] Timeout waiting for DDS response from downstream {}, co-located in-proc endpoint is now available, breaking out to rebind",
+                                 boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
+                    return ActionAfterTimeout::TreatAsRejected;
+                }
+#endif
+                if (!client.action_server_is_ready()) {
+                    RDX_INFO_DEV(m_node_logger, __func__,
+                                 "[msg_uuid={}] Timeout waiting for DDS response from downstream {}, DDS action server is not ready, treating as rejected to retry",
+                                 boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
+                    return ActionAfterTimeout::TreatAsRejected;
+                }
+                RDX_INFO_DEV(m_node_logger, __func__,
+                             "[msg_uuid={}] Timeout after waiting for {} {} for downstream {}, do it again",
+                             boost::uuids::to_string(msg_uuid), time_waited.count(),
+                             _get_time_unit_name<TimeUnit_t>(), ds.get_downstream_spec().get_name());
+                return ActionAfterTimeout::WaitAgain;
             };
 
         while (attempts < max_attempts || no_drop) {
@@ -1420,8 +1671,109 @@ class AsyncActionOutputPort : public IStartStopProtocol
             }
 
             SendResult_t result;
+#if RDX_ENABLE_INTRA_PROCESS
+            std::shared_ptr<inproc::InProcActionEndpoint<ActionType_t>> inproc_ep;
+            std::weak_ptr<inproc::InProcGoalState<ActionType_t>> inproc_goal_state_weak;
+            if (ds_idx.has_value()) {
+                inproc_ep = _resolve_inproc_endpoint(*ds_idx);
+            }
+#endif
+
             try {
+#if RDX_ENABLE_INTRA_PROCESS
+#    if RDX_ENABLE_INTER_PROCESS
+                bool hybrid_wait_timed_out = false;
+                if (inproc_ep == nullptr && ds_idx.has_value()) {
+                    auto client = ds.get_action_client();
+                    if (client != nullptr && !client->action_server_is_ready()) {
+                        const std::string resolved_name = _get_downstream_resolved_action_name(*ds_idx);
+                        const auto deadline = std::chrono::steady_clock::now() + send_timeout;
+                        auto &registry = inproc::InProcActionRegistry::instance();
+                        constexpr auto kHybridWaitSlice = std::chrono::milliseconds(10);
+                        auto should_abort = [this]() { return this->_is_aborting_or_shutting_down(); };
+                        while (!_is_aborting_or_shutting_down()) {
+                            inproc_ep = _resolve_inproc_endpoint(*ds_idx);
+                            if (inproc_ep != nullptr) {
+                                break;
+                            }
+                            if (client->action_server_is_ready()) {
+                                // Re-check in-proc registry AFTER DDS reports ready because
+                                // AsyncActionInputPort::init() registers in-proc BEFORE creating its DDS server.
+                                inproc_ep = _resolve_inproc_endpoint(*ds_idx);
+                                break;
+                            }
+                            const auto now = std::chrono::steady_clock::now();
+                            if (now >= deadline) {
+                                break;
+                            }
+                            const auto remaining_ms =
+                                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+                            const auto slice =
+                                (remaining_ms <= std::chrono::milliseconds::zero())
+                                    ? std::chrono::milliseconds(1)
+                                    : (remaining_ms < kHybridWaitSlice ? remaining_ms : kHybridWaitSlice);
+                            (void)registry.template wait_for_endpoint<ActionType_t>(
+                                resolved_name, slice, should_abort);
+                        }
+                        if (inproc_ep == nullptr) {
+                            inproc_ep = _resolve_inproc_endpoint(*ds_idx);
+                        }
+                        if (inproc_ep == nullptr && !client->action_server_is_ready()) {
+                            hybrid_wait_timed_out = true;
+                        }
+                    } else if (client != nullptr) {
+                        // Re-check once after seeing DDS ready to prefer a co-located in-proc peer.
+                        inproc_ep = _resolve_inproc_endpoint(*ds_idx);
+                    }
+                }
+#    endif // RDX_ENABLE_INTER_PROCESS
+
+                if (inproc_ep != nullptr) {
+                    std::shared_ptr<const typename ActionType_t::Goal> goal_ptr = prebuilt_inproc_goal;
+                    if (!goal_ptr) {
+                        goal_ptr = std::make_shared<typename ActionType_t::Goal>(target_data.get_goal());
+                    }
+
+                    std::vector<inproc::InProcFrameLease> fallback_leases;
+                    const std::vector<inproc::InProcFrameLease> *leases_ptr = prebound_inproc_leases;
+                    if (leases_ptr == nullptr) {
+                        if (ds.get_downstream_spec().get_frame_payload_policy() != FramePayloadPolicy::Detach) {
+                            inproc::pin_goal_inproc_tokens(*goal_ptr, fallback_leases);
+                        }
+                        leases_ptr = &fallback_leases;
+                    }
+
+                    if (entry && !leases_ptr->empty() && !entry->completed.load(std::memory_order_acquire)) {
+                        std::lock_guard<std::mutex> lock(m_window_state->mutex);
+                        if (!entry->completed.load(std::memory_order_acquire)) {
+                            entry->is_inproc = true;
+                            entry->frame_leases = *leases_ptr;
+                        }
+                    }
+
+                    result = _send_inproc_to_downstream(
+                        inproc_ep, goal_ptr, ds, wrapped_options, *leases_ptr, &inproc_goal_state_weak);
+                }
+#    if RDX_ENABLE_INTER_PROCESS
+                else if (hybrid_wait_timed_out) {
+                    // Neither a co-located in-proc endpoint nor a DDS server became ready within send_timeout.
+                    result.response_code = ActionDownstreamResponse::TIMEOUT;
+                }
+#    endif
+                else {
+                    if (inproc::goal_has_inproc_tokens(target_data.get_goal())) {
+                        TargetData_t materialized_copy = target_data;
+                        inproc::materialize_goal_inproc_frames(materialized_copy.get_goal());
+                        result = _send_data_to_downstream(
+                            materialized_copy, ds, send_timeout, wrapped_options, timeout_callback);
+                    } else {
+                        result = _send_data_to_downstream(
+                            target_data, ds, send_timeout, wrapped_options, timeout_callback);
+                    }
+                }
+#else
                 result = _send_data_to_downstream(target_data, ds, send_timeout, wrapped_options, timeout_callback);
+#endif
             } catch (...) {
                 if (entry) {
                     _complete_in_flight_entry(m_window_state, window, entry, nullptr, false);
@@ -1429,14 +1781,20 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 throw;
             }
 
-            if (result.goal_handle_future.valid() &&
-                result.response_code.has_value() &&
-                *result.response_code == ActionDownstreamResponse::ACCEPTED) {
+            if (result.accepted()) {
                 result.result_future = entry_result_future;
                 if (entry && !entry->completed.load(std::memory_order_acquire)) {
                     std::lock_guard<std::mutex> lock(m_window_state->mutex);
                     if (!entry->completed.load(std::memory_order_acquire)) {
                         entry->goal_handle = result.goal_handle;
+                        entry->goal_id = result.get_goal_id();
+                        entry->is_inproc = result.is_inproc;
+#if RDX_ENABLE_INTRA_PROCESS
+                        if (result.is_inproc) {
+                            entry->inproc_goal_state = inproc_goal_state_weak;
+                            entry->inproc_endpoint = inproc_ep;
+                        }
+#endif
                     }
                 }
                 if (output_result != nullptr) {
@@ -1460,7 +1818,21 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 return -1;
             }
 
-            if (!result.goal_handle_future.valid()) {
+            if (result.is_inproc) {
+                if (result.response_code.has_value() &&
+                    *result.response_code == ActionDownstreamResponse::REJECTED) {
+                    RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] InProc frame rejected by downstream {}",
+                                 boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
+                } else {
+                    RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] InProc downstream {} unavailable",
+                                 boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
+                }
+#if RDX_ENABLE_INTRA_PROCESS
+                if ((!inproc_ep || !inproc_ep->is_alive()) && ds_idx.has_value()) {
+                    _reclaim_expired_entries_for_indices(std::vector<size_t>{*ds_idx}, false);
+                }
+#endif
+            } else if (!result.goal_handle_future.valid()) {
                 RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Not sending frame to downstream {}, goal handle future is invalid",
                              boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
                 if (ds_idx.has_value()) {
@@ -1512,13 +1884,103 @@ class AsyncActionOutputPort : public IStartStopProtocol
         return -1;
     }
 
-    //! send a single piece of data to downstream
+#if RDX_ENABLE_INTRA_PROCESS
+    /**
+     * @brief Send an immutable shared goal directly to a co-located intra-process endpoint.
+     * @details Emits matched out_send_goal_call and out_send_goal_ack PerfProfiler spans using
+     *          the exact generated GoalUUID and zero serialized raw_image bytes for inproc tokens.
+     * @param endpoint Resolved live InProcActionEndpoint for the target downstream.
+     * @param goal Shared immutable action goal payload.
+     * @param ds Target downstream descriptor.
+     * @param send_goal_options Wrapped completion/feedback callbacks.
+     * @param frame_leases Frame leases pinned by the goal state if accepted.
+     * @param out_goal_state Optional weak_ptr receiving the accepted InProcGoalState.
+     * @return Transport-agnostic SendResult_t with is_inproc=true and response_code set.
+     */
+    SendResult_t _send_inproc_to_downstream(
+        const std::shared_ptr<inproc::InProcActionEndpoint<ActionType_t>> &endpoint,
+        std::shared_ptr<const typename ActionType_t::Goal> goal,
+        const Downstream_t &ds,
+        const std::optional<typename DeliveryRequest_t::SendGoalOptions_t> &send_goal_options,
+        const std::vector<inproc::InProcFrameLease> &frame_leases,
+        std::weak_ptr<inproc::InProcGoalState<ActionType_t>> *out_goal_state)
+    {
+        SendResult_t result;
+        result.is_inproc = true;
+        if (!endpoint || !goal) {
+            result.response_code = ActionDownstreamResponse::REJECTED;
+            return result;
+        }
+
+        const rclcpp_action::GoalUUID goal_id = to_ros_goal_uuid(UUIDTrait::generate());
+
+        typename inproc::InProcGoalState<ActionType_t>::CompletionCallback_t completion_cb;
+        typename inproc::InProcGoalState<ActionType_t>::FeedbackCallback_t feedback_cb;
+        if (send_goal_options.has_value()) {
+            completion_cb = send_goal_options->result_callback;
+            if (send_goal_options->feedback_callback) {
+                auto user_fb = send_goal_options->feedback_callback;
+                feedback_cb = [user_fb = std::move(user_fb)](
+                                  std::shared_ptr<const typename ActionType_t::Feedback> fb) {
+                    user_fb(nullptr, std::move(fb));
+                };
+            }
+        }
+
+#    ifdef RDX_ENABLE_PERF_PROFILE
+        RDX_PERF_NODE_SCOPE(_perf_node_name());
+        const auto &_rdx_ds_name = ds.get_downstream_spec().get_name();
+        const auto _rdx_msg_uuid = ::redoxi_works::perf::to_uuid_array(ActionDataTrait_t::get_uuid(*goal));
+        const auto _rdx_task_id = ::redoxi_works::perf::to_uuid_array(
+            ActionDataTrait_t::get_source_task_metadata(*goal).source_task_id);
+        const int64_t _rdx_frame_num = ::redoxi_works::perf_detail::extract_goal_frame_num(*goal);
+        const int64_t _rdx_approx_bytes = ::redoxi_works::perf_detail::extract_goal_approx_bytes(*goal);
+        const int64_t _rdx_call_ts_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+        ::redoxi_works::perf::PerfProfiler::record_event_with_meta(
+            "out_send_goal_call", _rdx_ds_name.c_str(), _rdx_call_ts_ns, 0,
+            _rdx_msg_uuid, _rdx_task_id, _rdx_frame_num, {}, _rdx_approx_bytes);
+#    else
+        (void)ds;
+#    endif
+
+        const ActionDownstreamResponse resp = endpoint->try_send_goal(
+            goal_id,
+            std::move(goal),
+            std::move(completion_cb),
+            frame_leases,
+            std::move(feedback_cb),
+            out_goal_state);
+
+#    ifdef RDX_ENABLE_PERF_PROFILE
+        {
+            const int64_t _rdx_ack_ts_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+            const int64_t _rdx_ack_dur_ns =
+                _rdx_ack_ts_ns >= _rdx_call_ts_ns ? (_rdx_ack_ts_ns - _rdx_call_ts_ns) : 0;
+            const auto _rdx_goal_uuid = (resp == ActionDownstreamResponse::ACCEPTED)
+                                            ? ::redoxi_works::perf::to_uuid_array(to_boost_uuid(goal_id))
+                                            : std::array<uint8_t, 16>{};
+            ::redoxi_works::perf::PerfProfiler::record_event_with_meta(
+                "out_send_goal_ack", _rdx_ds_name.c_str(), _rdx_ack_ts_ns, _rdx_ack_dur_ns,
+                _rdx_msg_uuid, _rdx_task_id, _rdx_frame_num, _rdx_goal_uuid, 0);
+        }
+#    endif
+
+        result.response_code = resp;
+        if (resp == ActionDownstreamResponse::ACCEPTED) {
+            result.goal_id = goal_id;
+        }
+        return result;
+    }
+#endif // RDX_ENABLE_INTRA_PROCESS
+
+    //! send a single piece of data to downstream over ROS 2 DDS (or return REJECTED when INTER=0)
     virtual SendResult_t _send_data_to_downstream(const TargetData_t &target_data,
                                                   const Downstream_t &ds,
                                                   TimeUnit_t timeout,
                                                   std::optional<typename DeliveryRequest_t::SendGoalOptions_t> send_goal_options = std::nullopt,
                                                   std::optional<SendTimeoutCallback_t> timeout_callback = std::nullopt)
     {
+#if RDX_ENABLE_INTER_PROCESS
         //! Get the action client for the downstream
         auto client = ds.get_action_client();
         if (client == nullptr) {
@@ -1531,7 +1993,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
                       boost::uuids::to_string(target_data.get_source_data_uuid()),
                       ds.get_downstream_spec().get_name());
 
-#ifdef RDX_ENABLE_PERF_PROFILE
+#    ifdef RDX_ENABLE_PERF_PROFILE
         RDX_PERF_NODE_SCOPE(_perf_node_name());
         const auto &_rdx_ds_name = ds.get_downstream_spec().get_name();
         RDX_PERF_CTX_SCOPE(
@@ -1539,7 +2001,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
             ::redoxi_works::perf::to_uuid_array(target_data.get_source_data_uuid()),
             ::redoxi_works::perf::to_uuid_array(target_data.get_source_task_metadata().source_task_id),
             ::redoxi_works::perf_detail::extract_goal_frame_num(goal));
-#endif
+#    endif
 
         //! Use SyncActionSender to send the goal and wait for the response
         SyncActionSender_t sender;
@@ -1548,6 +2010,17 @@ class AsyncActionOutputPort : public IStartStopProtocol
         auto result = sender.template send<ActionDataTrait_t>(goal, *client, timeout, send_goal_options, timeout_callback);
 
         return result;
+#else
+        (void)target_data;
+        (void)ds;
+        (void)timeout;
+        (void)send_goal_options;
+        (void)timeout_callback;
+        SendResult_t result;
+        result.is_inproc = true;
+        result.response_code = ActionDownstreamResponse::REJECTED;
+        return result;
+#endif
     }
 
     //! Ping the downstream node
@@ -1559,6 +2032,23 @@ class AsyncActionOutputPort : public IStartStopProtocol
         target_data.set_source_data_uuid(boost::uuids::random_generator()());
         ActionDataTrait_t::mark_with_control_signal(target_data.get_goal(), ControlSignalCode::Ping);
 
+#if RDX_ENABLE_INTRA_PROCESS
+        _ensure_downstream_bindings_initialized();
+        if (const auto ds_idx = _find_downstream_index(ds); ds_idx.has_value()) {
+            if (auto ep = _resolve_inproc_endpoint(*ds_idx)) {
+                if (timeout == TimeUnit_t::zero()) {
+                    return false;
+                }
+                static const std::vector<inproc::InProcFrameLease> kEmptyLeases;
+                auto goal_ptr = std::make_shared<typename ActionType_t::Goal>(std::move(target_data.get_goal()));
+                auto inproc_res = _send_inproc_to_downstream(
+                    ep, std::move(goal_ptr), ds, std::nullopt, kEmptyLeases, nullptr);
+                return inproc_res.accepted();
+            }
+        }
+#endif
+
+#if RDX_ENABLE_INTER_PROCESS
         //! Send the ping message to the downstream
         auto result = _send_data_to_downstream(target_data, ds, timeout);
 
@@ -1577,6 +2067,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
             auto goal_handle = result.goal_handle_future.get();
             return goal_handle != nullptr;
         }
+#else
+        return false;
+#endif
     }
 
   protected:
@@ -1717,6 +2210,99 @@ class AsyncActionOutputPort : public IStartStopProtocol
         m_window_state->stopping.store(false, std::memory_order_release);
     }
 
+    //! Initialize per-downstream in-process registry binding states aligned 1:1 with m_downstreams
+    void _init_downstream_bindings()
+    {
+#if RDX_ENABLE_INTRA_PROCESS
+        std::lock_guard<std::mutex> lock(m_binding_mutex);
+        m_downstream_bindings.clear();
+        m_downstream_bindings.reserve(m_downstreams.size());
+        for (const auto &ds : m_downstreams) {
+            DownstreamBindingState state;
+            const auto &raw_name = ds.get_downstream_spec().get_action_name();
+            if (m_parent_node) {
+                state.resolved_action_name = inproc::resolve_action_name(m_parent_node, raw_name);
+            } else if (m_parent_lifecycle_node) {
+                state.resolved_action_name = inproc::resolve_action_name(m_parent_lifecycle_node, raw_name);
+            } else {
+                state.resolved_action_name = raw_name;
+            }
+            state.cached_epoch = 0;
+            m_downstream_bindings.push_back(std::move(state));
+        }
+#endif
+    }
+
+    //! Ensure binding cache size matches m_downstreams (guards subclasses overriding _connect_to_downstreams)
+    void _ensure_downstream_bindings_initialized()
+    {
+#if RDX_ENABLE_INTRA_PROCESS
+        bool need_init = false;
+        {
+            std::lock_guard<std::mutex> lock(m_binding_mutex);
+            need_init = (m_downstream_bindings.size() != m_downstreams.size());
+        }
+        if (need_init) {
+            _init_downstream_bindings();
+        }
+#endif
+    }
+
+#if RDX_ENABLE_INTRA_PROCESS
+    //! Retrieve the canonical ROS-resolved action name for downstream index ds_idx
+    std::string _get_downstream_resolved_action_name(size_t ds_idx) const
+    {
+        std::lock_guard<std::mutex> lock(m_binding_mutex);
+        if (ds_idx < m_downstream_bindings.size()) {
+            return m_downstream_bindings[ds_idx].resolved_action_name;
+        }
+        if (ds_idx < m_downstreams.size()) {
+            return m_downstreams[ds_idx].get_downstream_spec().get_action_name();
+        }
+        return {};
+    }
+
+    //! Resolve a co-located in-process endpoint using lock-free epoch fast path and lazy registry re-query
+    std::shared_ptr<inproc::InProcActionEndpoint<ActionType_t>> _resolve_inproc_endpoint(size_t ds_idx)
+    {
+        auto &registry = inproc::InProcActionRegistry::instance();
+        const uint64_t current_epoch = registry.epoch();
+        std::string resolved_name;
+
+        {
+            std::lock_guard<std::mutex> lock(m_binding_mutex);
+            if (ds_idx >= m_downstream_bindings.size()) {
+                return nullptr;
+            }
+            auto &binding = m_downstream_bindings[ds_idx];
+            if (binding.cached_epoch == current_epoch) {
+                auto ep = binding.cached_endpoint.lock();
+                if (ep && ep->is_alive()) {
+                    return ep;
+                }
+                return nullptr;
+            }
+            resolved_name = binding.resolved_action_name;
+        }
+
+        uint64_t looked_up_epoch = 0;
+        auto ep = registry.template lookup<ActionType_t>(resolved_name, &looked_up_epoch);
+        if (ep && !ep->is_alive()) {
+            ep.reset();
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(m_binding_mutex);
+            if (ds_idx < m_downstream_bindings.size()) {
+                auto &binding = m_downstream_bindings[ds_idx];
+                binding.cached_epoch = looked_up_epoch;
+                binding.cached_endpoint = ep;
+            }
+        }
+        return ep;
+    }
+#endif
+
     //! Resolve the index of a downstream inside m_downstreams
     std::optional<size_t> _find_downstream_index(const Downstream_t &ds) const noexcept
     {
@@ -1820,7 +2406,15 @@ class AsyncActionOutputPort : public IStartStopProtocol
         const std::shared_ptr<InFlightEntry> &entry,
         WrappedResult_t *wrapped_result,
         ResultCallback_t *out_user_callback,
-        typename GoalHandle_t::SharedPtr *out_goal_handle = nullptr)
+        typename GoalHandle_t::SharedPtr *out_goal_handle = nullptr
+#if RDX_ENABLE_INTRA_PROCESS
+        ,
+        bool *out_is_inproc = nullptr,
+        std::weak_ptr<inproc::InProcGoalState<ActionType_t>> *out_inproc_goal_state = nullptr,
+        std::weak_ptr<inproc::InProcActionEndpoint<ActionType_t>> *out_inproc_endpoint = nullptr,
+        std::vector<inproc::InProcFrameLease> *out_frame_leases = nullptr
+#endif
+    )
     {
         if (!window_cb || !window || !entry) {
             return false;
@@ -1830,6 +2424,13 @@ class AsyncActionOutputPort : public IStartStopProtocol
         }
 
         typename GoalHandle_t::SharedPtr captured_goal_handle;
+        rclcpp_action::GoalUUID captured_goal_id{};
+#if RDX_ENABLE_INTRA_PROCESS
+        bool captured_is_inproc = false;
+        std::weak_ptr<inproc::InProcGoalState<ActionType_t>> captured_inproc_goal_state;
+        std::weak_ptr<inproc::InProcActionEndpoint<ActionType_t>> captured_inproc_endpoint;
+        std::vector<inproc::InProcFrameLease> local_frame_leases;
+#endif
         {
             std::lock_guard<std::mutex> lock(window_cb->mutex);
             if (window->in_flight > 0) {
@@ -1843,6 +2444,13 @@ class AsyncActionOutputPort : public IStartStopProtocol
                                }),
                 entries.end());
             captured_goal_handle = entry->goal_handle;
+            captured_goal_id = entry->goal_id;
+#if RDX_ENABLE_INTRA_PROCESS
+            captured_is_inproc = entry->is_inproc;
+            captured_inproc_goal_state = entry->inproc_goal_state;
+            captured_inproc_endpoint = entry->inproc_endpoint;
+            local_frame_leases = std::move(entry->frame_leases);
+#endif
             if (out_user_callback != nullptr) {
                 *out_user_callback = std::move(entry->user_result_callback);
             } else {
@@ -1853,10 +2461,28 @@ class AsyncActionOutputPort : public IStartStopProtocol
         if (out_goal_handle != nullptr) {
             *out_goal_handle = captured_goal_handle;
         }
+#if RDX_ENABLE_INTRA_PROCESS
+        if (out_is_inproc != nullptr) {
+            *out_is_inproc = captured_is_inproc;
+        }
+        if (out_inproc_goal_state != nullptr) {
+            *out_inproc_goal_state = std::move(captured_inproc_goal_state);
+        }
+        if (out_inproc_endpoint != nullptr) {
+            *out_inproc_endpoint = std::move(captured_inproc_endpoint);
+        }
+        if (out_frame_leases != nullptr) {
+            *out_frame_leases = std::move(local_frame_leases);
+        }
+#endif
 
         if (wrapped_result != nullptr) {
-            if (captured_goal_handle != nullptr && wrapped_result->goal_id == rclcpp_action::GoalUUID{}) {
-                wrapped_result->goal_id = captured_goal_handle->get_goal_id();
+            if (wrapped_result->goal_id == rclcpp_action::GoalUUID{}) {
+                if (captured_goal_id != rclcpp_action::GoalUUID{}) {
+                    wrapped_result->goal_id = captured_goal_id;
+                } else if (captured_goal_handle != nullptr) {
+                    wrapped_result->goal_id = captured_goal_handle->get_goal_id();
+                }
             }
             if (entry->result_promise != nullptr) {
                 try {
@@ -1886,15 +2512,24 @@ class AsyncActionOutputPort : public IStartStopProtocol
         }
 
         ResultCallback_t user_cb;
+#if RDX_ENABLE_INTRA_PROCESS
+        std::vector<inproc::InProcFrameLease> leases_to_release;
+        const bool claimed = _claim_and_release_in_flight_entry(
+            window_cb, window, entry, result_ptr,
+            invoke_user_callback ? &user_cb : nullptr,
+            nullptr, nullptr, nullptr, nullptr, &leases_to_release);
+#else
         const bool claimed = _claim_and_release_in_flight_entry(
             window_cb, window, entry, result_ptr,
             invoke_user_callback ? &user_cb : nullptr);
+#endif
         if (!claimed) {
             return false;
         }
         if (invoke_user_callback && user_cb && result_ptr != nullptr) {
             user_cb(*result_ptr);
         }
+        // leases_to_release drops here after user_cb finishes.
         return true;
     }
 
@@ -1949,37 +2584,70 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 continue;
             }
 
+#if RDX_ENABLE_INTER_PROCESS
             typename ActionClient_t::SharedPtr client;
+#endif
             std::string ds_name;
             std::string action_name;
             if (c.ds_idx < m_downstreams.size()) {
+#if RDX_ENABLE_INTER_PROCESS
                 client = m_downstreams[c.ds_idx].get_action_client();
+#endif
                 ds_name = m_downstreams[c.ds_idx].get_downstream_spec().get_name();
                 action_name = m_downstreams[c.ds_idx].get_downstream_spec().get_action_name();
             }
-
-            const bool server_ready = (client != nullptr) && client->action_server_is_ready();
 
             WrappedResult_t aborted_result;
             aborted_result.code = rclcpp_action::ResultCode::ABORTED;
 
             ResultCallback_t user_cb;
             typename GoalHandle_t::SharedPtr goal_handle;
+#if RDX_ENABLE_INTRA_PROCESS
+            bool entry_is_inproc = false;
+            std::weak_ptr<inproc::InProcGoalState<ActionType_t>> inproc_goal_state;
+            std::weak_ptr<inproc::InProcActionEndpoint<ActionType_t>> inproc_endpoint;
+            std::vector<inproc::InProcFrameLease> leases_to_release;
+            const bool claimed = _claim_and_release_in_flight_entry(
+                m_window_state, c.window, c.entry, &aborted_result, &user_cb, &goal_handle,
+                &entry_is_inproc, &inproc_goal_state, &inproc_endpoint, &leases_to_release);
+#else
             const bool claimed = _claim_and_release_in_flight_entry(
                 m_window_state, c.window, c.entry, &aborted_result, &user_cb, &goal_handle);
+#endif
             if (!claimed) {
                 continue;
             }
 
+            bool server_ready = false;
             bool cancel_requested = false;
-            if (server_ready && client != nullptr && goal_handle != nullptr) {
-                try {
-                    (void)client->async_cancel_goal(goal_handle);
-                    cancel_requested = true;
-                } catch (const std::exception &) {
-                    // Best-effort cancellation; server or client may have already cleared the goal.
+#if RDX_ENABLE_INTRA_PROCESS
+            if (entry_is_inproc) {
+                auto ep = inproc_endpoint.lock();
+                server_ready = (ep != nullptr) && ep->is_alive();
+                if (server_ready) {
+                    if (auto state = inproc_goal_state.lock()) {
+                        state->request_cancel();
+                        cancel_requested = true;
+                    }
                 }
             }
+#    if RDX_ENABLE_INTER_PROCESS
+            else
+#    endif
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+            {
+                server_ready = (client != nullptr) && client->action_server_is_ready();
+                if (server_ready && client != nullptr && goal_handle != nullptr) {
+                    try {
+                        (void)client->async_cancel_goal(goal_handle);
+                        cancel_requested = true;
+                    } catch (const std::exception &) {
+                        // Best-effort cancellation; server or client may have already cleared the goal.
+                    }
+                }
+            }
+#endif
 
             RDX_LOG_WARN(
                 m_node_logger, __func__, false,
@@ -2227,7 +2895,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
     void _delivery_worker_loop()
     {
         while (true) {
-            DeliveryTask_t task;
+            QueuedDeliveryItem item;
             {
                 std::unique_lock<std::mutex> lock(m_queue_mutex);
                 m_queue_not_empty_cv.wait_for(lock, std::chrono::milliseconds(50), [this]() {
@@ -2237,8 +2905,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 });
 
                 if (_is_aborting_or_shutting_down()) {
+                    std::deque<QueuedDeliveryItem> drained;
                     if (!m_delivery_queue.empty()) {
-                        m_delivery_queue.clear();
+                        drained.swap(m_delivery_queue);
                         m_queue_not_full_cv.notify_all();
                     }
                     if (m_worker_stop_requested) {
@@ -2246,9 +2915,16 @@ class AsyncActionOutputPort : public IStartStopProtocol
                         m_delivery_worker_id = std::thread::id{};
                         m_queue_drained_cv.notify_all();
                         m_queue_not_full_cv.notify_all();
+                        lock.unlock();
+                        drained.clear();
                         return;
                     }
                     m_queue_drained_cv.notify_all();
+                    if (!drained.empty()) {
+                        lock.unlock();
+                        drained.clear();
+                        lock.lock();
+                    }
                     m_queue_not_empty_cv.wait_for(lock, std::chrono::milliseconds(50), [this]() {
                         return m_worker_stop_requested || !_is_aborting_or_shutting_down();
                     });
@@ -2273,7 +2949,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
                     continue;
                 }
 
-                task = std::move(m_delivery_queue.front());
+                item = std::move(m_delivery_queue.front());
                 m_delivery_queue.pop_front();
                 m_task_in_progress = true;
             }
@@ -2281,10 +2957,11 @@ class AsyncActionOutputPort : public IStartStopProtocol
             // Event-driven wakeup for producers waiting in push_request()
             m_queue_not_full_cv.notify_one();
 
+            // item.pinned_leases remain alive across both preprocess and main delivery
             try {
                 RDX_PERF_NODE_SCOPE(this->_perf_node_name());
                 DeliveryTask_t preprocessed_task;
-                const int prep_ret = this->_do_task_delivery_preprocess(task, preprocessed_task);
+                const int prep_ret = this->_do_task_delivery_preprocess(item.task, preprocessed_task);
                 if (prep_ret != 0) {
                     RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID,
                                  "Failed to preprocess data, error code: {}", prep_ret);
@@ -2301,17 +2978,19 @@ class AsyncActionOutputPort : public IStartStopProtocol
                               "Unhandled exception in output port delivery worker: {}", ex.what());
             }
 
+            std::deque<QueuedDeliveryItem> drained_after;
             {
                 std::lock_guard<std::mutex> lock(m_queue_mutex);
                 m_task_in_progress = false;
                 if (_is_aborting_or_shutting_down() && !m_delivery_queue.empty()) {
-                    m_delivery_queue.clear();
+                    drained_after.swap(m_delivery_queue);
                     m_queue_not_full_cv.notify_all();
                 }
                 if (m_delivery_queue.empty()) {
                     m_queue_drained_cv.notify_all();
                 }
             }
+            drained_after.clear();
         }
     }
 
@@ -2327,12 +3006,18 @@ class AsyncActionOutputPort : public IStartStopProtocol
     std::shared_ptr<WindowControlBlock> m_window_state{std::make_shared<WindowControlBlock>()};
     std::atomic<uint64_t> m_next_in_flight_entry_id{1};
 
+#if RDX_ENABLE_INTRA_PROCESS
+    // per-downstream epoch-cached in-process registry bindings
+    mutable std::mutex m_binding_mutex;
+    std::vector<DownstreamBindingState> m_downstream_bindings;
+#endif
+
     // per-port dedicated delivery worker and bounded FIFO queue
     std::mutex m_queue_mutex;
     std::condition_variable m_queue_not_empty_cv;
     std::condition_variable m_queue_not_full_cv;
     std::condition_variable m_queue_drained_cv;
-    std::deque<DeliveryTask_t> m_delivery_queue;
+    std::deque<QueuedDeliveryItem> m_delivery_queue;
     size_t m_delivery_queue_capacity{1};
     bool m_worker_running{false};
     bool m_worker_stop_requested{false};

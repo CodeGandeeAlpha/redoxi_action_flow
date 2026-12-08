@@ -29,7 +29,8 @@ find_package(redoxi_shared_memory REQUIRED)
 set(srcfiles
     src/redoxi_common_cpp.cpp src/redoxi_ros_util.cpp
     src/image_proc/ImageStamper.cpp src/ros_utils/StampedImagePub.cpp
-    src/image_proc/utils.cpp src/image_proc/FrameMediator.cpp)
+    src/image_proc/utils.cpp src/image_proc/FrameMediator.cpp
+    src/inproc/InProcFramePool.cpp src/inproc/InProcFrameStore.cpp)
 
 set(required_dependencies ${OpenCV_LIBS} fmt::fmt nlohmann_json::nlohmann_json
                           TBB::tbb json_struct::json_struct)

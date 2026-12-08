@@ -1,11 +1,13 @@
 #pragma once
 
 #include <redoxi_common_cpp/redoxi_concepts.hpp>
+#include <redoxi_common_nodes/async_action_port/PortServerGoalHandle.hpp>
 #include <redoxi_common_nodes/async_action_port/input_port_concepts.hpp>
 #include <redoxi_public_msgs/action/process_frame.hpp>
 #include <rosidl_runtime_cpp/traits.hpp>
 #include <json_struct/json_struct.h>
 #include <any>
+#include <utility>
 namespace redoxi_works
 {
 
@@ -19,7 +21,7 @@ template <RosActionConcept TAction>
 struct DefaultReceiveSourceData {
     using ActionType_t = TAction;
     using Goal_t = typename ActionType_t::Goal;
-    using GoalHandle_t = rclcpp_action::ServerGoalHandle<ActionType_t>;
+    using GoalHandle_t = PortServerGoalHandle<ActionType_t>;
     using GoalHandlePromise_t = std::promise<std::shared_ptr<GoalHandle_t>>;
 
     virtual ~DefaultReceiveSourceData() = default;
@@ -30,9 +32,40 @@ struct DefaultReceiveSourceData {
         return m_goal_uuid;
     }
 
-    //! Get goal handle future
+    /**
+     * @brief Retrieve the transport-agnostic server goal handle using the zero-promise fast path.
+     * @details Returns m_ready_goal_handle directly in O(1) when populated (intra-process goals),
+     *          otherwise blocks on m_goal_handle_future.get() (ROS 2 DDS goals).
+     * @return Shared pointer to the PortServerGoalHandle, or nullptr if unavailable.
+     */
+    virtual std::shared_ptr<GoalHandle_t> get_goal_handle() const
+    {
+        if (m_ready_goal_handle) {
+            return m_ready_goal_handle;
+        }
+        if (m_goal_handle_future.valid()) {
+            return m_goal_handle_future.get();
+        }
+        return nullptr;
+    }
+
+    /**
+     * @brief Get a shared_future resolving to the transport-agnostic server goal handle.
+     * @details For DDS goals returns the promise-backed future; for in-process goals with
+     *          m_ready_goal_handle set, lazily materializes a pre-satisfied shared_future on demand
+     *          without allocating a promise on the hot path.
+     * @return Shared future yielding the PortServerGoalHandle.
+     */
     virtual std::shared_future<std::shared_ptr<GoalHandle_t>> get_goal_handle_future() const
     {
+        if (m_goal_handle_future.valid()) {
+            return m_goal_handle_future;
+        }
+        if (m_ready_goal_handle) {
+            std::promise<std::shared_ptr<GoalHandle_t>> ready_promise;
+            ready_promise.set_value(m_ready_goal_handle);
+            return ready_promise.get_future().share();
+        }
         return m_goal_handle_future;
     }
 
@@ -60,6 +93,15 @@ struct DefaultReceiveSourceData {
         m_goal_uuid = goal_uuid;
     }
 
+    /**
+     * @brief Store an already-constructed PortServerGoalHandle directly without allocating a std::promise.
+     * @param goal_handle Ready transport-agnostic server goal handle.
+     */
+    virtual void set_goal_handle_ready(std::shared_ptr<GoalHandle_t> goal_handle)
+    {
+        m_ready_goal_handle = std::move(goal_handle);
+    }
+
     //! Set goal handle promise
     virtual void set_goal_handle_promise(std::shared_ptr<GoalHandlePromise_t> goal_handle_promise)
     {
@@ -73,8 +115,9 @@ struct DefaultReceiveSourceData {
     std::any auxiliary_data;
 
   public:
-    rclcpp_action::GoalUUID m_goal_uuid;
+    rclcpp_action::GoalUUID m_goal_uuid{};
     std::shared_ptr<const Goal_t> m_goal;
+    std::shared_ptr<GoalHandle_t> m_ready_goal_handle;
     std::shared_ptr<GoalHandlePromise_t> m_goal_handle_promise;
     std::shared_future<std::shared_ptr<GoalHandle_t>> m_goal_handle_future;
 };

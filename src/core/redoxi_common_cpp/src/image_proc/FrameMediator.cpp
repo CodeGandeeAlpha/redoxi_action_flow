@@ -1,7 +1,9 @@
 #include <redoxi_common_cpp/_pch.hpp>
 
 #include "redoxi_common_cpp/image_proc/FrameMediator.hpp"
+#include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 #include <redoxi_common_cpp/image_proc/frame_payload_utils.hpp>
+#include <redoxi_common_cpp/inproc/InProcFrameStore.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <redoxi_common_cpp/image_proc/utils.hpp>
 #include <redoxi_common_cpp/ros_utils/shm_utils.hpp>
@@ -76,8 +78,18 @@ FrameMediator::FrameMediator(const FrameMsg_t *frame_msg)
 bool FrameMediator::has_image_data() const noexcept
 {
     if (m_frame_msg != nullptr) {
-        return !m_frame_msg->raw_image.data.empty() ||
-               shm_utils::ShmTokenTraits::is_valid(m_frame_msg->shm_token);
+        if (!m_frame_msg->raw_image.data.empty()) {
+            return true;
+        }
+        const auto &shm_token = m_frame_msg->shm_token;
+        if (inproc::is_inproc_token(shm_token)) {
+#if RDX_ENABLE_INTRA_PROCESS
+            return inproc::InProcFrameStore::instance().contains(shm_token);
+#else
+            return false;
+#endif
+        }
+        return shm_utils::ShmTokenTraits::is_valid(shm_token);
     }
     return !m_frame.empty();
 }
@@ -161,6 +173,23 @@ int FrameMediator::to_cv_image_shared(cv::Mat &output) const
         auto cv_img = cv_bridge::toCvShare(raw_image, dummy);
         output = cv_img->image;
         return 0;
+    } else if (inproc::is_inproc_token(shm_token)) {
+#if RDX_ENABLE_INTRA_PROCESS
+        cv::Mat resolved;
+        if (!inproc::InProcFrameStore::instance().get_mat(shm_token, resolved)) {
+            RDX_WARN_DEV(nullptr, __func__,
+                         "failed to resolve inproc frame token, region_key={}, object_id={}",
+                         shm_token.region_key, shm_token.object_id);
+            return return_error();
+        }
+        output = std::move(resolved);
+        return 0;
+#else
+        RDX_WARN_DEV(nullptr, __func__,
+                     "cannot resolve inproc frame token when RDX_ENABLE_INTRA_PROCESS=0, region_key={}, object_id={}",
+                     shm_token.region_key, shm_token.object_id);
+        return return_error();
+#endif
     } else {
         // try shm
 
@@ -273,7 +302,9 @@ int FrameMediator::to_image_msg(sensor_msgs::msg::Image &image_msg,
                           "Using existing raw image data, size={}", raw_image.data.size());
             if (source_encoding == target_encoding) {
                 RDX_DEBUG_DEV(nullptr, __func__, "{}", "Encodings match, copying raw image directly");
-                image_msg = raw_image;
+                if (&image_msg != &raw_image) {
+                    image_msg = raw_image;
+                }
             } else {
                 RDX_DEBUG_DEV(nullptr, __func__, "{}", "Converting encoding using cv_bridge");
                 auto cv_img_ptr = cv_bridge::toCvCopy(raw_image, target_encoding);
@@ -317,28 +348,146 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
 
     MsgStorageOptions_t _storage_options = storage_options.value_or(MsgStorageOptions_t());
 
-    bool use_shm = false;
+    enum class ResolvedStorage {
+        RosSerialized,
+        SharedMemory,
+        InProc,
+    };
+
+    ResolvedStorage resolved_storage = ResolvedStorage::RosSerialized;
     std::shared_ptr<shared_memory::SharedMemoryClient> shm_client;
     std::string source_encoding = get_encoding();
     std::string target_encoding = encoding.value_or(source_encoding);
 
     switch (_storage_options.storage_type) {
         case MsgStorageOptions_t::StorageType::Auto:
-            // do we have a client?
+#if RDX_ENABLE_INTRA_PROCESS
+            if (inproc::InProcLeaseScope::is_active() ||
+                _storage_options.inproc_lease_collector != nullptr) {
+                resolved_storage = ResolvedStorage::InProc;
+                break;
+            }
+#endif
+            // do we have an external shm client?
             shm_client = shared_memory::SharedMemoryFactory::get_instance().get_default_client().lock();
-            use_shm = shm_client != nullptr; // make decision based on whether we have a client
+            resolved_storage = (shm_client != nullptr) ? ResolvedStorage::SharedMemory
+                                                       : ResolvedStorage::RosSerialized;
             break;
         case MsgStorageOptions_t::StorageType::RosSerialized:
-            use_shm = false;
+            resolved_storage = ResolvedStorage::RosSerialized;
             break;
         case MsgStorageOptions_t::StorageType::SharedMemory:
             shm_client = shared_memory::SharedMemoryFactory::get_instance().get_default_client().lock();
-            use_shm = true; // no matter what, use shm
+            resolved_storage = ResolvedStorage::SharedMemory;
             break;
+        case MsgStorageOptions_t::StorageType::InProc:
+#if RDX_ENABLE_INTRA_PROCESS
+            resolved_storage = ResolvedStorage::InProc;
+            break;
+#else
+            RDX_WARN_DEV(nullptr, __func__, "{}",
+                         "StorageType::InProc requested when RDX_ENABLE_INTRA_PROCESS=0");
+            return -1;
+#endif
     }
 
+    auto copy_envelope_if_needed = [&]() {
+        if (m_frame_msg != nullptr && &frame_msg != m_frame_msg) {
+            frame_msg.x_uid = m_frame_msg->x_uid;
+            frame_msg.x_control = m_frame_msg->x_control;
+            frame_msg.x_task_metadata = m_frame_msg->x_task_metadata;
+            frame_msg.any_data = m_frame_msg->any_data;
+        }
+    };
+
+#if RDX_ENABLE_INTRA_PROCESS
+    if (resolved_storage == ResolvedStorage::InProc) {
+        auto record_lease = [&](inproc::InProcFrameLease lease) {
+            if (!lease) {
+                return;
+            }
+            if (_storage_options.inproc_lease_collector != nullptr) {
+                bool exists = false;
+                for (const auto &existing : *_storage_options.inproc_lease_collector) {
+                    if (existing && existing->id == lease->id) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    _storage_options.inproc_lease_collector->push_back(lease);
+                }
+            }
+            if (inproc::InProcLeaseScope::is_active()) {
+                inproc::InProcLeaseScope::record(std::move(lease));
+            }
+        };
+
+        // Fast path: preserve live same-PID "inproc" token with zero pixel copy when encoding matches
+        if (m_frame_msg != nullptr && source_encoding == target_encoding &&
+            inproc::is_local_inproc_token(m_frame_msg->shm_token)) {
+            if (auto existing_lease = inproc::InProcFrameStore::instance().acquire_lease(m_frame_msg->shm_token)) {
+                record_lease(std::move(existing_lease));
+                copy_envelope_if_needed();
+                if (&frame_msg != m_frame_msg) {
+                    frame_msg.metadata = m_frame_msg->metadata;
+                    frame_msg.shm_token = m_frame_msg->shm_token;
+                }
+                frame_msg.raw_image = sensor_msgs::msg::Image{};
+                frame_msg.encoded_image = sensor_msgs::msg::CompressedImage{};
+                return 0;
+            }
+        }
+
+        const bool has_lease_sink =
+            inproc::InProcLeaseScope::is_active() || (_storage_options.inproc_lease_collector != nullptr);
+        if (!has_lease_sink) {
+            RDX_WARN_DEV(nullptr, __func__, "{}",
+                         "StorageType::InProc requires an active InProcLeaseScope or inproc_lease_collector");
+            return -1;
+        }
+
+        cv::Mat output_image;
+        bool got_cvmat = false;
+        if (source_encoding == target_encoding) {
+            got_cvmat = to_cv_image_shared(output_image) == 0;
+        } else {
+            got_cvmat = to_cv_image_copy(output_image, encoding) == 0;
+        }
+
+        if (!got_cvmat) {
+            return -1;
+        }
+        if (output_image.empty()) {
+            if (m_frame_msg != nullptr) {
+                copy_frame_without_payload(*m_frame_msg, frame_msg);
+            } else {
+                frame_msg.metadata = m_frame_metadata;
+                detach_frame_payload(frame_msg);
+            }
+            return 0;
+        }
+
+        redoxi_public_msgs::msg::SharedMemoryToken token;
+        auto lease = inproc::InProcFrameStore::instance().put(output_image, target_encoding, &token);
+        if (!lease) {
+            return -1;
+        }
+        record_lease(std::move(lease));
+
+        copy_envelope_if_needed();
+        frame_msg.raw_image = sensor_msgs::msg::Image{};
+        frame_msg.encoded_image = sensor_msgs::msg::CompressedImage{};
+        frame_msg.shm_token = std::move(token);
+        frame_msg.metadata = m_frame_metadata;
+        make_metadata_compatible(&frame_msg.metadata, output_image);
+        frame_msg.metadata.encoding = target_encoding;
+        return 0;
+    }
+#endif
+
     //! Convert image to frame message with optional encoding conversion and storage options
-    if (!use_shm) {
+    if (resolved_storage == ResolvedStorage::RosSerialized) {
         RDX_INFO_DEV(nullptr, __func__, "{}", "not using shared memory, converting image to frame message");
         // not using shared memory, just convert it normally
         auto ret = to_image_msg(frame_msg.raw_image, encoding);
@@ -354,19 +503,25 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
             }
             return 0;
         }
+        copy_envelope_if_needed();
+        frame_msg.shm_token = redoxi_public_msgs::msg::SharedMemoryToken{};
+        frame_msg.encoded_image = sensor_msgs::msg::CompressedImage{};
         frame_msg.metadata = m_frame_metadata;
         make_metadata_compatible(&frame_msg.metadata, frame_msg.raw_image);
         return 0;
     } else {
-        // you want to use shm
+        // you want to use external shm
         RDX_INFO_DEV(nullptr, __func__, "{}", "using shared memory");
-        if (m_frame_msg) {
-            // we have a frame message, is it already in shared memory and encoding is the same?
+        if (m_frame_msg != nullptr && shm_client != nullptr) {
+            // we have a frame message, is it already in a compatible external shared memory and encoding is the same?
             const auto &shm_token = m_frame_msg->shm_token;
-            if (shm_utils::ShmTokenTraits::is_valid(shm_token) && source_encoding == target_encoding) {
+            if (shm_utils::ShmTokenTraits::is_client_and_token_compatible(shm_client.get(), shm_token) &&
+                source_encoding == target_encoding) {
                 // yes, just copy it
                 RDX_INFO_DEV(nullptr, __func__, "{}", "frame message is already in shared memory, encoding is the same, just copy token");
-                frame_msg = *m_frame_msg;
+                if (&frame_msg != m_frame_msg) {
+                    frame_msg = *m_frame_msg;
+                }
                 return 0;
             }
         }
@@ -407,7 +562,7 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
             }
 
             // now we have a client, put the frame into it
-            auto &shm_token = frame_msg.shm_token;
+            redoxi_public_msgs::msg::SharedMemoryToken shm_token;
             shared_memory::ObjectIdentifier obj_id;
             auto data_block = shm_client->create_datablock();
             data_block->from_cvmat(output_image);
@@ -449,7 +604,10 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
             shm_token.tensor_metadata.shape = {(int64_t)output_image.rows, (int64_t)output_image.cols, (int64_t)output_image.channels()};
             shm_token.tensor_metadata.dtype = image_utils::cv_type_to_string(output_image.type());
 
-            frame_msg.shm_token = shm_token;
+            copy_envelope_if_needed();
+            frame_msg.raw_image = sensor_msgs::msg::Image{};
+            frame_msg.encoded_image = sensor_msgs::msg::CompressedImage{};
+            frame_msg.shm_token = std::move(shm_token);
             frame_msg.metadata = m_frame_metadata;
             make_metadata_compatible(&frame_msg.metadata, output_image);
             frame_msg.metadata.encoding = target_encoding;

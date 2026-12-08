@@ -10,6 +10,7 @@
 #include <json_struct/json_struct.h>
 #include <nlohmann/json.hpp>
 
+#include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 #include <redoxi_basic_cpp/logging/utils.hpp>
 #include <redoxi_common_nodes/async_action_port/output_port_concepts.hpp>
 #include <redoxi_public_msgs/action/process_frame.hpp>
@@ -1395,6 +1396,7 @@ class DefaultDownstream
             m_node = node;
         }
 
+#if RDX_ENABLE_INTER_PROCESS
         // create action client
         RDX_INFO_DEV(node, __func__, "Creating action client for action '{}'", spec.get_action_name());
         m_action_client = rclcpp_action::create_client<ActionType_t>(node, spec.get_action_name());
@@ -1409,6 +1411,11 @@ class DefaultDownstream
         // }
 
         RDX_INFO_DEV(node, __func__, "Action client for action '{}' created", spec.get_action_name());
+#else
+        m_action_client.reset();
+        RDX_INFO_DEV(node, __func__, "Skipping DDS action client creation for action '{}' (RDX_ENABLE_INTER_PROCESS=0)",
+                     spec.get_action_name());
+#endif
 
         return 0;
     }

@@ -16,8 +16,11 @@
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/thread/synchronized_value.hpp>
 
+#include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 #include <redoxi_common_nodes/visibility_control.h>
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
+#include <redoxi_common_nodes/async_action_port/InProcActionRegistry.hpp>
+#include <redoxi_common_nodes/async_action_port/PortServerGoalHandle.hpp>
 #include <redoxi_common_nodes/async_action_port/input_port_concepts.hpp>
 #include <redoxi_common_nodes/async_action_port/AsyncActionInputTypes.hpp>
 #include <redoxi_common_cpp/redoxi_tbb_util.hpp>
@@ -124,7 +127,19 @@ class AsyncActionInputPort : public IStartStopProtocol
 
     virtual ~AsyncActionInputPort() noexcept
     {
+#if RDX_ENABLE_INTRA_PROCESS
+        if (m_inproc_endpoint) {
+            inproc::InProcActionRegistry::instance().unregister_endpoint(
+                m_resolved_action_name, m_inproc_endpoint);
+            m_inproc_endpoint->deactivate();
+            m_inproc_endpoint.reset();
+        }
+#endif
         abort_pop();
+#if RDX_ENABLE_INTER_PROCESS
+        m_action_server.reset();
+#endif
+        _reset_queue();
     }
 
     // useful types
@@ -159,7 +174,51 @@ class AsyncActionInputPort : public IStartStopProtocol
             return -1;
         }
 
-        // create the action server
+        if (!m_parent_node && !m_parent_lifecycle_node) {
+            RDX_RAISE_ERROR("[{}] No parent node or lifecycle node can be used (all nullptr)", __func__);
+            return -1;
+        }
+
+        // initialize the queue before exposing the port to any transport
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            m_buffer_capacity = m_init_config->get_buffer_capacity();
+            m_aborting = false;
+        }
+
+        // resolve canonical ROS action name (honoring node namespace and remappings)
+        if (m_parent_node) {
+            m_resolved_action_name = inproc::resolve_action_name(m_parent_node, action_name);
+        } else {
+            m_resolved_action_name = inproc::resolve_action_name(m_parent_lifecycle_node, action_name);
+        }
+
+#if RDX_ENABLE_INTRA_PROCESS
+        // Register in-process endpoint BEFORE creating DDS server so co-located hybrid senders
+        // never race ahead onto DDS discovery before the local endpoint is visible.
+        RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID,
+                      "Registering in-process action endpoint [{}] (resolved: [{}])",
+                      action_name, m_resolved_action_name);
+        m_inproc_endpoint = std::make_shared<inproc::InProcActionEndpoint<ActionType_t>>(
+            [this](const rclcpp_action::GoalUUID &goal_id,
+                   std::shared_ptr<const ActionGoal_t> goal,
+                   typename inproc::InProcGoalState<ActionType_t>::CompletionCallback_t on_complete,
+                   const std::vector<inproc::InProcFrameLease> &frame_leases,
+                   typename inproc::InProcGoalState<ActionType_t>::FeedbackCallback_t on_feedback,
+                   std::weak_ptr<inproc::InProcGoalState<ActionType_t>> *out_goal_state) {
+                return this->_on_inproc_goal_received(
+                    goal_id,
+                    std::move(goal),
+                    std::move(on_complete),
+                    frame_leases,
+                    std::move(on_feedback),
+                    out_goal_state);
+            });
+        inproc::InProcActionRegistry::instance().register_endpoint(m_resolved_action_name, m_inproc_endpoint);
+#endif
+
+#if RDX_ENABLE_INTER_PROCESS
+        // create the ROS 2 DDS action server
         RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "Creating action server [{}]", action_name);
 
         // override the default result timeout, otherwise there may be too many pending goals
@@ -171,27 +230,22 @@ class AsyncActionInputPort : public IStartStopProtocol
             m_action_server = rclcpp_action::create_server<ActionType_t>(
                 m_parent_node, action_name,
                 std::bind(&AsyncActionInputPort::_on_goal_received, this, std::placeholders::_1, std::placeholders::_2),
-                std::bind(&AsyncActionInputPort::_on_goal_cancel_request, this, std::placeholders::_1),
-                std::bind(&AsyncActionInputPort::_on_goal_accepted, this, std::placeholders::_1),
+                std::bind(&AsyncActionInputPort::_on_ros_goal_cancel_request, this, std::placeholders::_1),
+                std::bind(&AsyncActionInputPort::_on_ros_goal_accepted, this, std::placeholders::_1),
                 server_options);
-        } else if (m_parent_lifecycle_node) {
+        } else {
             m_action_server = rclcpp_action::create_server<ActionType_t>(
                 m_parent_lifecycle_node, action_name,
                 std::bind(&AsyncActionInputPort::_on_goal_received, this, std::placeholders::_1, std::placeholders::_2),
-                std::bind(&AsyncActionInputPort::_on_goal_cancel_request, this, std::placeholders::_1),
-                std::bind(&AsyncActionInputPort::_on_goal_accepted, this, std::placeholders::_1),
+                std::bind(&AsyncActionInputPort::_on_ros_goal_cancel_request, this, std::placeholders::_1),
+                std::bind(&AsyncActionInputPort::_on_ros_goal_accepted, this, std::placeholders::_1),
                 server_options);
-        } else {
-            RDX_RAISE_ERROR("[{}] No parent node or lifecycle node can be used (all nullptr)", __func__);
-            return -1;
         }
-
-        // initialize the queue
-        {
-            std::lock_guard<std::mutex> lock(m_queue_mutex);
-            m_buffer_capacity = m_init_config->get_buffer_capacity();
-            m_aborting = false;
-        }
+#else
+        m_action_server.reset();
+        RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID,
+                      "Skipping DDS action server creation for [{}] (RDX_ENABLE_INTER_PROCESS=0)", action_name);
+#endif
 
         // state transition: BEFORE_INIT -> STOPPED
         _set_status(NodeStatusCode::STOPPED);
@@ -368,10 +422,19 @@ class AsyncActionInputPort : public IStartStopProtocol
         return data;
     }
 
-    //! Get the action server for custom usage
+    //! Get the action server for custom usage (nullptr when RDX_ENABLE_INTER_PROCESS == 0)
     auto get_action_server() const
     {
         return m_action_server;
+    }
+
+    /**
+     * @brief Get the canonical ROS-resolved action name registered by this input port.
+     * @return Const reference to the resolved action name string.
+     */
+    const std::string &get_resolved_action_name() const noexcept
+    {
+        return m_resolved_action_name;
     }
 
     //! Get the current port configuration
@@ -384,12 +447,15 @@ class AsyncActionInputPort : public IStartStopProtocol
     //! Reset the queue, clear all data and wake up all waiting threads
     void _reset_queue()
     {
+        SourceDataQueue_t drained;
         {
             std::lock_guard<std::mutex> lock(m_queue_mutex);
             m_aborting = true;
-            m_source_data_queue.clear();
+            drained.swap(m_source_data_queue);
         }
         m_queue_cv.notify_all();
+        // Destroy drained items (and any InProcGoalState destructor abort guards) outside m_queue_mutex.
+        drained.clear();
     }
 
     //! Set the status
@@ -397,6 +463,200 @@ class AsyncActionInputPort : public IStartStopProtocol
     {
         m_status = status;
     }
+
+#if RDX_ENABLE_INTRA_PROCESS
+    /**
+     * @brief Handle a direct in-process goal submission from a co-located output port.
+     * @details Enforces full semantic parity with ROS 2 DDS goal handling: STARTED check,
+     *          Ping capacity check + immediate abort reply, user admission/enqueued/accepted/rejected
+     *          callbacks, bounded FIFO queue, immediate condition-variable wakeup, zero-promise
+     *          PortServerGoalHandle attachment, and PerfProfiler in_goal_received/in_goal_accepted spans.
+     * @param uuid Unique goal identifier generated by the sender.
+     * @param goal Immutable shared goal pointer.
+     * @param on_complete Upstream completion callback attached only upon acceptance.
+     * @param frame_leases Frame leases pinned by the goal state if accepted.
+     * @param on_feedback Optional feedback callback.
+     * @param out_goal_state Optional weak_ptr receiving the accepted InProcGoalState.
+     * @return ActionDownstreamResponse::ACCEPTED or ActionDownstreamResponse::REJECTED.
+     */
+    ActionDownstreamResponse _on_inproc_goal_received(
+        const rclcpp_action::GoalUUID &uuid,
+        std::shared_ptr<const ActionGoal_t> goal,
+        typename inproc::InProcGoalState<ActionType_t>::CompletionCallback_t on_complete,
+        const std::vector<inproc::InProcFrameLease> &frame_leases,
+        typename inproc::InProcGoalState<ActionType_t>::FeedbackCallback_t on_feedback,
+        std::weak_ptr<inproc::InProcGoalState<ActionType_t>> *out_goal_state)
+    {
+        if (!goal) {
+            return ActionDownstreamResponse::REJECTED;
+        }
+
+        RDX_PERF_NODE_SCOPE(_perf_node_name());
+#    if !defined(RDX_DISABLE_DEBUG) || defined(RDX_ENABLE_PERF_PROFILE)
+        const auto msg_uuid = ActionDataTrait_t::get_uuid(*goal);
+#    endif
+#    ifndef RDX_DISABLE_DEBUG
+        const auto msg_uuid_str = boost::uuids::to_string(msg_uuid);
+        const std::string log_prefix = "[msg_uuid=" + msg_uuid_str + "]";
+#    endif
+        const bool is_ping = ActionDataTrait_t::get_control_signal_code(*goal) == ControlSignalCode::Ping;
+
+#    ifdef RDX_ENABLE_PERF_PROFILE
+        const auto _rdx_msg_uuid_arr = ::redoxi_works::perf::to_uuid_array(msg_uuid);
+        const auto _rdx_task_id_arr = ::redoxi_works::perf::to_uuid_array(
+            ActionDataTrait_t::get_source_task_metadata(*goal).source_task_id);
+        const int64_t _rdx_frame_num = ::redoxi_works::perf_detail::extract_goal_frame_num(*goal);
+        const auto _rdx_goal_uuid_arr = ::redoxi_works::perf::to_uuid_array(to_boost_uuid(uuid));
+        ::redoxi_works::perf::PerfScope _rdx_perf_in_goal_rx(
+            "in_goal_received",
+            "-",
+            _rdx_msg_uuid_arr,
+            _rdx_task_id_arr,
+            _rdx_frame_num,
+            _rdx_goal_uuid_arr,
+            get_num_buffered_requests());
+#    endif
+
+        RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{} InProc goal received, is_ping={}", log_prefix, is_ping);
+
+        if (m_status.load(std::memory_order_acquire) != NodeStatusCode::STARTED) {
+            RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{} REJECTED, Port is not started", log_prefix);
+            return ActionDownstreamResponse::REJECTED;
+        }
+
+        if (is_ping) {
+            bool has_room = false;
+            {
+                std::lock_guard<std::mutex> lock(m_queue_mutex);
+                has_room = (m_status.load(std::memory_order_acquire) == NodeStatusCode::STARTED) &&
+                           !m_aborting &&
+                           (m_buffer_capacity <= 0 ||
+                            static_cast<int64_t>(m_source_data_queue.size()) < m_buffer_capacity);
+            }
+            if (!has_room) {
+                return ActionDownstreamResponse::REJECTED;
+            }
+#    ifdef RDX_ENABLE_PERF_PROFILE
+            ::redoxi_works::perf::PerfScope _rdx_perf_in_goal_acc(
+                "in_goal_accepted",
+                "-",
+                _rdx_msg_uuid_arr,
+                _rdx_task_id_arr,
+                _rdx_frame_num,
+                _rdx_goal_uuid_arr);
+#    endif
+            auto ping_state = std::make_shared<inproc::InProcGoalState<ActionType_t>>(
+                uuid,
+                std::move(goal),
+                std::move(on_complete),
+                std::vector<inproc::InProcFrameLease>{},
+                std::move(on_feedback));
+            if (out_goal_state != nullptr) {
+                *out_goal_state = ping_state;
+            }
+            // Match DDS _on_goal_accepted(): terminate Ping immediately with abort().
+            ping_state->abort(m_ping_response);
+            return ActionDownstreamResponse::ACCEPTED;
+        }
+
+        if (m_on_goal_received_callback) {
+            const int ret = m_on_goal_received_callback(uuid, goal);
+            if (ret != 0) {
+                RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID,
+                              "{} REJECTED, User does not want to accept the goal", log_prefix);
+                return ActionDownstreamResponse::REJECTED;
+            }
+        }
+
+        auto goal_state = std::make_shared<inproc::InProcGoalState<ActionType_t>>(uuid, goal);
+        auto goal_handle = std::make_shared<GoalHandle_t>(goal_state);
+        auto source_data = std::make_shared<SourceData_t>();
+        source_data->set_goal(goal);
+        source_data->set_goal_uuid(uuid);
+        source_data->set_goal_handle_ready(goal_handle);
+
+        bool enqueued = false;
+        [[maybe_unused]] int64_t queue_size_after = 0;
+#    ifdef RDX_ENABLE_PERF_PROFILE
+        int64_t _rdx_acc_start_ns = 0;
+#    endif
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mutex);
+            if (m_status.load(std::memory_order_acquire) == NodeStatusCode::STARTED &&
+                !m_aborting &&
+                (m_buffer_capacity <= 0 ||
+                 static_cast<int64_t>(m_source_data_queue.size()) < m_buffer_capacity)) {
+                goal_state->attach_delivery_state(
+                    std::move(on_complete), frame_leases, std::move(on_feedback));
+                m_source_data_queue.push_back(source_data);
+                enqueued = true;
+#    ifdef RDX_ENABLE_PERF_PROFILE
+                _rdx_acc_start_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+#    endif
+            }
+            queue_size_after = static_cast<int64_t>(m_source_data_queue.size());
+        }
+#    ifdef RDX_ENABLE_PERF_PROFILE
+        _rdx_perf_in_goal_rx.set_extra(queue_size_after);
+#    endif
+
+        if (enqueued) {
+            if (out_goal_state != nullptr) {
+                *out_goal_state = goal_state;
+            }
+            if (m_on_goal_enqueued_callback) {
+                m_on_goal_enqueued_callback(source_data);
+            }
+            if (m_on_goal_accepted_callback) {
+                m_on_goal_accepted_callback(goal_handle);
+            }
+            m_queue_cv.notify_one();
+#    ifdef RDX_ENABLE_PERF_PROFILE
+            {
+                const int64_t _rdx_acc_end_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
+                const int64_t _rdx_acc_dur_ns =
+                    _rdx_acc_end_ns >= _rdx_acc_start_ns ? (_rdx_acc_end_ns - _rdx_acc_start_ns) : 0;
+                ::redoxi_works::perf::PerfProfiler::record_event_with_meta(
+                    "in_goal_accepted",
+                    "-",
+                    _rdx_acc_start_ns,
+                    _rdx_acc_dur_ns,
+                    _rdx_msg_uuid_arr,
+                    _rdx_task_id_arr,
+                    _rdx_frame_num,
+                    _rdx_goal_uuid_arr,
+                    0);
+            }
+#    endif
+            RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID,
+                          "{} ACCEPTED (inproc), Goal enqueued, num goals in the queue={}", log_prefix, queue_size_after);
+            return ActionDownstreamResponse::ACCEPTED;
+        }
+
+        RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID,
+                      "{} REJECTED (inproc), Failed to enqueue goal", log_prefix);
+        if (m_on_goal_rejected_callback) {
+            m_on_goal_rejected_callback(uuid, goal);
+        }
+        return ActionDownstreamResponse::REJECTED;
+    }
+#endif // RDX_ENABLE_INTRA_PROCESS
+
+#if RDX_ENABLE_INTER_PROCESS
+    //! Adapter wrapping ROS 2 DDS ServerGoalHandle cancel requests into PortServerGoalHandle
+    rclcpp_action::CancelResponse _on_ros_goal_cancel_request(
+        std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionType_t>> ros_goal_handle)
+    {
+        return _on_goal_cancel_request(std::make_shared<GoalHandle_t>(std::move(ros_goal_handle)));
+    }
+
+    //! Adapter wrapping ROS 2 DDS ServerGoalHandle acceptance callbacks into PortServerGoalHandle
+    void _on_ros_goal_accepted(
+        std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionType_t>> ros_goal_handle)
+    {
+        _on_goal_accepted(std::make_shared<GoalHandle_t>(std::move(ros_goal_handle)));
+    }
+#endif
 
     //! Handle goal received
     virtual rclcpp_action::GoalResponse _on_goal_received(const rclcpp_action::GoalUUID &uuid,
@@ -718,8 +978,16 @@ class AsyncActionInputPort : public IStartStopProtocol
     rclcpp::Logger m_node_logger;
     std::shared_ptr<InitConfig_t> m_init_config;
 
-    // the action server
+    // the action server (nullptr when RDX_ENABLE_INTER_PROCESS == 0)
     typename rclcpp_action::Server<ActionType_t>::SharedPtr m_action_server;
+
+    // canonical ROS-resolved action name
+    std::string m_resolved_action_name;
+
+#if RDX_ENABLE_INTRA_PROCESS
+    // registered process-local endpoint handle
+    std::shared_ptr<inproc::InProcActionEndpoint<ActionType_t>> m_inproc_endpoint;
+#endif
 
 #ifdef ASYNC_INPUT_PORT_USE_TBB_HASH_MAP
     // buffer map for storing source data, unordered
