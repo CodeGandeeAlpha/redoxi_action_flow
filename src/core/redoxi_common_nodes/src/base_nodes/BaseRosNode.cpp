@@ -122,6 +122,7 @@ void BaseRosNode::_internal_start_step_thread()
     auto interval = m_runtime_config->step_interval;
 
     m_step_thread = std::make_shared<std::thread>([this, interval]() {
+        RDX_PERF_NODE_SCOPE(this->get_name());
         while (rclcpp::ok() && m_step_running) {
             // sleep no more than interval, taking into account the time taken by _step()
             auto start = std::chrono::steady_clock::now();

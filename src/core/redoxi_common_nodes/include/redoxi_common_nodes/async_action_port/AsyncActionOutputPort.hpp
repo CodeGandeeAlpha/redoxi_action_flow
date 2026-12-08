@@ -108,6 +108,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
     //! @return true if success, otherwise false
     virtual bool try_push_request(const DeliveryRequest_t &request)
     {
+        RDX_PERF_NODE_SCOPE(_perf_node_name());
         // must started first
         // RDX_ASSERT_CHECK_TRUE(m_status == NodeStatusCode::STARTED, "[{}] must started first", __func__);
         if (m_status != NodeStatusCode::STARTED) {
@@ -155,6 +156,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
         auto msg_uuid_str = UUIDTrait::to_string(msg_uuid);
 #endif
 #ifdef RDX_ENABLE_PERF_PROFILE
+        RDX_PERF_NODE_SCOPE(_perf_node_name());
         const auto &_rdx_cur_ctx = ::redoxi_works::perf::PerfProfiler::current_context();
         const char *_rdx_peer = _perf_resolve_peer(_rdx_cur_ctx.peer);
         const int64_t _rdx_src_fn = ::redoxi_works::perf_detail::extract_source_data_frame_num(request.get_source_data());
@@ -461,6 +463,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
         RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Setting work function ...");
         node.set_work_function(
             [this](const WorkInput_t &input, WorkOutput_t &output) -> int {
+                RDX_PERF_NODE_SCOPE(this->_perf_node_name());
                 // copy input to output
                 auto &out_payload = std::get<0>(output);
                 const auto &in_payload = std::get<0>(input);
@@ -477,6 +480,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
         RDX_LOG_DEBUG(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Setting output callback ...");
         node.set_output_callback(
             [this](const WorkOutput_t &output) -> int {
+                RDX_PERF_NODE_SCOPE(this->_perf_node_name());
                 auto &out_payload = std::get<0>(output);
                 auto result = this->_do_task_delivery_main(out_payload);
                 if (result.result_code != DeliveryResultCode::Success) {
@@ -873,6 +877,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
         DeliveryTask_t &task_output)
     {
 #ifdef RDX_ENABLE_PERF_PROFILE
+        RDX_PERF_NODE_SCOPE(_perf_node_name());
         const auto &_rdx_req = task_input.get_request();
         const char *_rdx_peer = _perf_resolve_peer(nullptr);
         RDX_PERF_CTX_SCOPE(
@@ -898,6 +903,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
     virtual DeliveryResult_t _do_task_delivery_main(const DeliveryTask_t &task)
     {
 #ifdef RDX_ENABLE_PERF_PROFILE
+        RDX_PERF_NODE_SCOPE(_perf_node_name());
         const auto &_rdx_req = task.get_request();
         const char *_rdx_peer = _perf_resolve_peer(nullptr);
         RDX_PERF_CTX_SCOPE(
@@ -1267,6 +1273,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
                       ds.get_downstream_spec().get_name());
 
 #ifdef RDX_ENABLE_PERF_PROFILE
+        RDX_PERF_NODE_SCOPE(_perf_node_name());
         const auto &_rdx_ds_name = ds.get_downstream_spec().get_name();
         RDX_PERF_CTX_SCOPE(
             _rdx_ds_name.c_str(),
@@ -1436,6 +1443,17 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
 #ifdef RDX_ENABLE_PERF_PROFILE
     std::string m_perf_port_role{"-"};
+
+    const char *_perf_node_name() const noexcept
+    {
+        if (m_parent_lifecycle_node) {
+            return m_parent_lifecycle_node->get_name();
+        }
+        if (m_parent_node) {
+            return m_parent_node->get_name();
+        }
+        return nullptr;
+    }
 
     const char *_perf_resolve_peer(const char *ctx_peer) const noexcept
     {

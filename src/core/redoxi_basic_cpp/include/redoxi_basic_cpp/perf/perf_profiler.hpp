@@ -81,9 +81,47 @@ inline void copy_fixed_str(char (&dst)[N], std::string_view src, const char *fal
 }
 
 /**
+ * @brief Sanitize a ROS node name into a fixed-size filename-safe character buffer.
+ *
+ * Leading slashes are stripped. ASCII alphanumeric characters and `_`, `-`, `.`
+ * are preserved; all other characters are replaced with `_`.
+ *
+ * @tparam N Destination buffer capacity including null terminator.
+ * @param src Source node name string view.
+ * @param dst Destination fixed-size array.
+ * @param fallback Value to write when @p src is empty after stripping leading slashes.
+ */
+template <std::size_t N>
+inline void sanitize_node_name(std::string_view src, char (&dst)[N], const char *fallback = "") noexcept
+{
+    static_assert(N > 0, "Fixed string capacity must be positive");
+    while (!src.empty() && src.front() == '/') {
+        src.remove_prefix(1);
+    }
+    if (src.empty()) {
+        copy_fixed_str(dst, nullptr, fallback);
+        return;
+    }
+    std::size_t out_idx = 0;
+    for (std::size_t i = 0; i < src.size() && out_idx + 1 < N; ++i) {
+        const unsigned char c = static_cast<unsigned char>(src[i]);
+        const bool is_alnum = (c >= '0' && c <= '9') ||
+                              (c >= 'A' && c <= 'Z') ||
+                              (c >= 'a' && c <= 'z');
+        if (is_alnum || c == '_' || c == '-' || c == '.') {
+            dst[out_idx++] = static_cast<char>(c);
+        } else {
+            dst[out_idx++] = '_';
+        }
+    }
+    dst[out_idx] = '\0';
+}
+
+/**
  * @brief Thread-local profiling context inherited by nested events and scopes.
  */
 struct PerfContext {
+    char node[48] = {};
     char peer[48] = "-";
     std::array<uint8_t, 16> msg_uuid{};
     std::array<uint8_t, 16> source_task_id{};
@@ -146,16 +184,38 @@ class REDOXI_BASIC_CPP_PUBLIC PerfProfiler
     static uint32_t current_tid() noexcept;
 
     /**
-     * @brief Set the process-wide ROS node name used to tag events and output files.
+     * @brief Set the process-wide fallback ROS node name used when no thread-local node override is active.
      * @param node_name Node name string (leading slashes are stripped).
      */
     static void set_process_node(const char *node_name) noexcept;
 
     /**
-     * @brief Set the process-wide ROS node name from a string view.
+     * @brief Set the process-wide fallback ROS node name from a string view.
      * @param node_name Node name string view.
      */
     static void set_process_node(std::string_view node_name) noexcept;
+
+    /**
+     * @brief Set or clear the calling thread's per-node override (`PerfContext::node`).
+     * @param node_name Node name string (leading slashes are stripped; nullptr or empty clears override).
+     */
+    static void set_thread_node(const char *node_name) noexcept;
+
+    /**
+     * @brief Set or clear the calling thread's per-node override from a string view.
+     * @param node_name Node name string view (empty clears override).
+     */
+    static void set_thread_node(std::string_view node_name) noexcept;
+
+    /**
+     * @brief Resolve the active node name for the calling thread.
+     *
+     * Returns the thread-local @ref PerfContext::node override when non-empty,
+     * otherwise falls back to the process-wide node name set via @ref set_process_node.
+     *
+     * @return Null-terminated active node name, or empty string if neither is set.
+     */
+    static const char *active_node_name() noexcept;
 
     /**
      * @brief Read the active thread-local profiling context.
@@ -222,30 +282,98 @@ class REDOXI_BASIC_CPP_PUBLIC PerfProfiler
                                        int64_t extra = 0) noexcept;
 
     /**
-     * @brief Accumulate an idle `_step()` polling duration without emitting a TSV row.
+     * @brief Accumulate an idle `_step()` polling duration for the active node without emitting a per-poll TSV row.
      * @param dur_ns Duration of the idle poll in nanoseconds.
      */
     static void record_idle_step(int64_t dur_ns) noexcept;
 
     /**
-     * @brief Flush all buffered events and summaries to TSV and JSON files idempotently.
+     * @brief Flush buffered events and per-node summaries to `<node>_pid<pid>.tsv` and `_summary.json`.
+     *
+     * Emits one TSV and JSON summary per distinct observed node using atomic temporary-file
+     * replacement. Repeated calls (e.g., as multiple composed nodes stop or during `atexit`)
+     * accumulate any newly recorded events or idle steps and atomically rewrite affected node
+     * snapshots, while returning false when no new data has arrived since the previous flush.
      *
      * Output directory defaults to `/tmp/rdx_perf` unless `RDX_PERF_OUTPUT_DIR` is set.
-     * @return true if files were written during this call, false if already flushed.
+     * @return true if one or more snapshot files were written during this call, false if unchanged.
      */
     static bool flush() noexcept;
 
     /**
-     * @brief Reset all buffered events, idle statistics, and flushed flag (for unit tests).
-     * @param clear_node Whether to also clear the process node name.
+     * @brief Reset all buffered events, flushed snapshots, and idle statistics (for unit tests).
+     * @param clear_node Whether to also clear the process node name and calling thread's node override.
      */
     static void reset_for_testing(bool clear_node = false) noexcept;
 
     /**
-     * @brief Build the output file base name (`<node_or_proc>_pid<pid>`).
+     * @brief Build the output file base name (`<active_node_or_proc>_pid<pid>`) for the calling thread.
      * @return Output base name without extension.
      */
     static std::string get_output_basename();
+
+    /**
+     * @brief Build the output file base name (`<node>_pid<pid>`) for an explicit node name.
+     * @param node_name Logical node name (sanitized; empty falls back to active/process node).
+     * @return Output base name without extension.
+     */
+    static std::string get_output_basename(std::string_view node_name);
+};
+
+/**
+ * @brief RAII guard that activates a thread-local per-node override and restores the prior node on exit.
+ *
+ * Overrides @ref PerfContext::node for the calling thread while preserving all other
+ * context fields (peer, UUIDs, frame number). When constructed with a null, empty, or
+ * slash-only name, the previous thread-local node override is kept unchanged.
+ */
+class REDOXI_BASIC_CPP_PUBLIC PerfNodeScope
+{
+  public:
+    /**
+     * @brief Activate a thread-local node override from a C-string.
+     * @param node_name Node name string (leading slashes are stripped; nullptr or empty keeps prior node).
+     */
+    explicit PerfNodeScope(const char *node_name) noexcept
+        : PerfNodeScope(node_name != nullptr ? std::string_view(node_name) : std::string_view{})
+    {
+    }
+
+    /**
+     * @brief Activate a thread-local node override from a string view.
+     * @param node_name Node name string view (empty keeps prior node).
+     */
+    explicit PerfNodeScope(std::string_view node_name) noexcept
+    {
+        copy_fixed_str(m_prev_node, PerfProfiler::current_context().node, "");
+        char sanitized[48] = {};
+        sanitize_node_name(node_name, sanitized, "");
+        if (sanitized[0] != '\0') {
+            PerfProfiler::set_thread_node(sanitized);
+        }
+    }
+
+    /**
+     * @brief Activate a thread-local node override from a std::string.
+     * @param node_name Node name string (empty keeps prior node).
+     */
+    explicit PerfNodeScope(const std::string &node_name) noexcept
+        : PerfNodeScope(std::string_view(node_name))
+    {
+    }
+
+    ~PerfNodeScope() noexcept
+    {
+        PerfProfiler::set_thread_node(m_prev_node);
+    }
+
+    PerfNodeScope(const PerfNodeScope &) = delete;
+    PerfNodeScope &operator=(const PerfNodeScope &) = delete;
+    PerfNodeScope(PerfNodeScope &&) = delete;
+    PerfNodeScope &operator=(PerfNodeScope &&) = delete;
+
+  private:
+    char m_prev_node[48] = {};
 };
 
 /**
@@ -256,12 +384,22 @@ class REDOXI_BASIC_CPP_PUBLIC PerfContextScope
   public:
     /**
      * @brief Activate a complete PerfContext for the lifetime of this scope.
+     *
+     * If @p ctx.node is empty, the calling thread's existing node override is preserved.
      * @param ctx New context to activate.
      */
     explicit PerfContextScope(const PerfContext &ctx) noexcept
         : m_prev(PerfProfiler::current_context())
     {
-        PerfProfiler::set_thread_context(ctx);
+        PerfContext next = ctx;
+        if (next.node[0] == '\0') {
+            copy_fixed_str(next.node, m_prev.node, "");
+        } else {
+            char sanitized[48] = {};
+            sanitize_node_name(std::string_view(next.node), sanitized, "");
+            copy_fixed_str(next.node, sanitized[0] != '\0' ? sanitized : m_prev.node, "");
+        }
+        PerfProfiler::set_thread_context(next);
     }
 
     /**
@@ -430,6 +568,7 @@ class REDOXI_BASIC_CPP_PUBLIC PerfScope
         , m_start_ns(PerfProfiler::now_ns())
         , m_extra(extra)
     {
+        copy_fixed_str(m_ctx.node, PerfProfiler::current_context().node, "");
         copy_fixed_str(m_ctx.peer, peer, "-");
         m_ctx.msg_uuid = msg_uuid;
         m_ctx.source_task_id = source_task_id;
@@ -486,9 +625,18 @@ class REDOXI_BASIC_CPP_PUBLIC PerfScope
     {
         const int64_t end_ns = PerfProfiler::now_ns();
         const int64_t dur_ns = end_ns >= m_start_ns ? (end_ns - m_start_ns) : 0;
-        PerfProfiler::record_event_with_meta(
-            m_stage, m_ctx.peer, m_start_ns, dur_ns,
-            m_ctx.msg_uuid, m_ctx.source_task_id, m_ctx.frame_num, m_ctx.goal_uuid, m_extra);
+        PerfEvent ev{};
+        ev.ts_mono_ns = m_start_ns;
+        ev.dur_ns = dur_ns;
+        copy_fixed_str(ev.node, m_ctx.node, "");
+        copy_fixed_str(ev.stage, m_stage, "-");
+        copy_fixed_str(ev.peer, m_ctx.peer, "-");
+        ev.msg_uuid = m_ctx.msg_uuid;
+        ev.source_task_id = m_ctx.source_task_id;
+        ev.frame_num = m_ctx.frame_num;
+        ev.goal_uuid = m_ctx.goal_uuid;
+        ev.extra = m_extra;
+        PerfProfiler::record_raw_event(ev);
     }
 
     PerfScope(const PerfScope &) = delete;
@@ -512,6 +660,9 @@ class REDOXI_BASIC_CPP_PUBLIC PerfScope
 
 #    define RDX_PERF_SET_NODE(node_name) \
         ::redoxi_works::perf::PerfProfiler::set_process_node(node_name)
+
+#    define RDX_PERF_NODE_SCOPE(node_name) \
+        ::redoxi_works::perf::PerfNodeScope RDX_PERF_DETAIL_CONCAT(_rdx_perf_node_scope_, __LINE__)(node_name)
 
 #    define RDX_PERF_CTX_SCOPE(...) \
         ::redoxi_works::perf::PerfContextScope RDX_PERF_DETAIL_CONCAT(_rdx_perf_ctx_, __LINE__)(__VA_ARGS__)
@@ -555,6 +706,7 @@ class REDOXI_BASIC_CPP_PUBLIC PerfScope
 #else
 
 #    define RDX_PERF_SET_NODE(node_name) ((void)0)
+#    define RDX_PERF_NODE_SCOPE(node_name) ((void)0)
 #    define RDX_PERF_CTX_SCOPE(...) ((void)0)
 #    define RDX_PERF_SCOPE(...) ((void)0)
 #    define RDX_PERF_SCOPE_META(...) ((void)0)

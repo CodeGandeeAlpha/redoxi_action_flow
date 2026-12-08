@@ -265,6 +265,7 @@ class AsyncActionInputPort : public IStartStopProtocol
         bool success = m_source_data_queue.try_pop(data);
 #ifdef RDX_ENABLE_PERF_PROFILE
         if (success && data) {
+            RDX_PERF_NODE_SCOPE(_perf_node_name());
             ::redoxi_works::common_nodes::perf_detail::mark_step_active();
             const auto *goal_ptr = data->get_goal();
             const auto msg_uuid = goal_ptr ? ::redoxi_works::perf::to_uuid_array(ActionDataTrait_t::get_uuid(*goal_ptr))
@@ -288,6 +289,7 @@ class AsyncActionInputPort : public IStartStopProtocol
         m_source_data_queue.pop(data);
 #ifdef RDX_ENABLE_PERF_PROFILE
         if (data) {
+            RDX_PERF_NODE_SCOPE(_perf_node_name());
             ::redoxi_works::common_nodes::perf_detail::mark_step_active();
             const auto *goal_ptr = data->get_goal();
             const auto msg_uuid = goal_ptr ? ::redoxi_works::perf::to_uuid_array(ActionDataTrait_t::get_uuid(*goal_ptr))
@@ -339,6 +341,7 @@ class AsyncActionInputPort : public IStartStopProtocol
     virtual rclcpp_action::GoalResponse _on_goal_received(const rclcpp_action::GoalUUID &uuid,
                                                           std::shared_ptr<const ActionGoal_t> goal)
     {
+        RDX_PERF_NODE_SCOPE(_perf_node_name());
 #ifndef RDX_DISABLE_DEBUG
         auto start_time = std::chrono::high_resolution_clock::now();
 #endif
@@ -458,6 +461,7 @@ class AsyncActionInputPort : public IStartStopProtocol
     //! Handle cancel request
     virtual rclcpp_action::CancelResponse _on_goal_cancel_request(std::shared_ptr<GoalHandle_t> goal_handle)
     {
+        RDX_PERF_NODE_SCOPE(_perf_node_name());
 #ifndef RDX_DISABLE_DEBUG
         const auto msg_uuid = ActionDataTrait_t::get_uuid(*goal_handle->get_goal());
         const auto msg_uuid_str = boost::uuids::to_string(msg_uuid);
@@ -494,6 +498,7 @@ class AsyncActionInputPort : public IStartStopProtocol
     //! Handle accepted goal
     virtual void _on_goal_accepted(std::shared_ptr<GoalHandle_t> goal_handle)
     {
+        RDX_PERF_NODE_SCOPE(_perf_node_name());
 #ifndef RDX_DISABLE_DEBUG
         auto start_time = std::chrono::high_resolution_clock::now();
 #endif
@@ -703,6 +708,19 @@ class AsyncActionInputPort : public IStartStopProtocol
     }
 
   private:
+#ifdef RDX_ENABLE_PERF_PROFILE
+    const char *_perf_node_name() const noexcept
+    {
+        if (m_parent_lifecycle_node) {
+            return m_parent_lifecycle_node->get_name();
+        }
+        if (m_parent_node) {
+            return m_parent_node->get_name();
+        }
+        return nullptr;
+    }
+#endif
+
     // cache ping response
     std::shared_ptr<ActionResult_t>
         m_ping_response;

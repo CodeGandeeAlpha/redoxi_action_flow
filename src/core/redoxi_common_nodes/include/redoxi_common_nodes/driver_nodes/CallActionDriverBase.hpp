@@ -183,6 +183,7 @@ class CallActionDriverBase : public OpenCloseNode
                                         std::shared_ptr<const typename InputTypes::SourceData_t> source_data,
                                         typename InputRequestHandler_t::ResourceToken_t &resource_token)
     {
+        RDX_PERF_NODE_SCOPE(this->get_name());
 #ifdef RDX_ENABLE_PERF_PROFILE
         const int64_t _rdx_req_start_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
 #endif
@@ -237,6 +238,7 @@ class CallActionDriverBase : public OpenCloseNode
                                         const typename CalleeTypes::RequestOutputRequest_t &callee_request,
                                         const typename CalleeTypes::Downstream_t &downstream)
     {
+        RDX_PERF_NODE_SCOPE(this->get_name());
         // pass along meta data from callee request
         out_downstream_request->copy_meta_info_from(callee_request);
 
@@ -523,6 +525,7 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
 #endif
 
 #ifdef RDX_ENABLE_PERF_PROFILE
+    RDX_PERF_NODE_SCOPE(this->get_name());
     const auto _rdx_ds_name = downstream.get_downstream_spec().get_name();
     const auto _rdx_msg_uuid = ::redoxi_works::perf::to_uuid_array(target_data.get_source_data_uuid());
     const auto _rdx_task_id = ::redoxi_works::perf::to_uuid_array(target_data.get_source_task_metadata().source_task_id);
