@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>redoxi_video_reader_rdk</name>
+  <version>0.0.0</version>
+  <description>S100P RDK hardware VPU/JPU video decoder and HB_PYM NV12 scaler pluginlib backend for redoxi_video_reader.</description>
+  <maintainer email="igamenovoer@example.com">igamenovoer</maintainer>
+  <license>TODO: License declaration</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>redoxi_video_reader</depend>
+  <depend>pluginlib</depend>
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

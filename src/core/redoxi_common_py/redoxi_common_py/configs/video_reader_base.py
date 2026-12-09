@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from enum import Enum
 from typing import Any, ClassVar
 
 import attrs.validators as av
-from attrs import define, field
+from attrs import Attribute, define, field
 
 import redoxi_common_py.configs.async_ports as portCfg
 import redoxi_common_py.configs.base_node as baseNodeCfg
@@ -87,12 +88,83 @@ ExampleConfig: dict[str, Any] = {
 
 __all__ = (
     [
+        "VideoBackendMode",
         "VideoReaderBaseInitConfig",
         "VideoReaderBaseRuntimeConfig",
     ]
     + baseNodeCfg.__all__
     + portCfg.__all__
 )
+
+
+class VideoBackendMode(str, Enum):
+    """Selection policy for video decoder and frame scaler backends.
+
+    Attributes
+    ----------
+    Auto : str
+        Prefer a hardware acceleration plugin (such as RDK) when available and
+        supporting the codec or scaling geometry, falling back to CPU otherwise.
+    Rdk : str
+        Require the S100P RDK hardware plugin backend; fail explicitly when
+        unavailable rather than silently falling back to CPU.
+    Cpu : str
+        Force the built-in portable CPU backend without loading hardware plugins.
+    """
+
+    Auto = "auto"
+    Rdk = "rdk"
+    Cpu = "cpu"
+
+
+def _validate_strict_int(
+    _instance: object,
+    attribute: Attribute[Any],
+    value: object,
+) -> None:
+    """Validate that an attribute value is an ``int`` and not a ``bool``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"'{attribute.name}' must be an int (not bool), got {type(value).__name__}"
+        )
+
+
+def _validate_positive_int(
+    _instance: object,
+    attribute: Attribute[Any],
+    value: object,
+) -> None:
+    """Validate that an attribute value is a strictly positive ``int``."""
+    _validate_strict_int(_instance, attribute, value)
+    assert isinstance(value, int)
+    if value <= 0:
+        raise ValueError(f"'{attribute.name}' must be > 0, got {value}")
+
+
+def _validate_non_negative_int(
+    _instance: object,
+    attribute: Attribute[Any],
+    value: object,
+) -> None:
+    """Validate that an attribute value is a non-negative ``int``."""
+    _validate_strict_int(_instance, attribute, value)
+    assert isinstance(value, int)
+    if value < 0:
+        raise ValueError(f"'{attribute.name}' must be >= 0, got {value}")
+
+
+def _validate_non_empty_str(
+    _instance: object,
+    attribute: Attribute[Any],
+    value: object,
+) -> None:
+    """Validate that an attribute value is a non-empty string."""
+    if not isinstance(value, str):
+        raise TypeError(
+            f"'{attribute.name}' must be a str, got {type(value).__name__}"
+        )
+    if not value.strip():
+        raise ValueError(f"'{attribute.name}' must be a non-empty string")
 
 
 @define(kw_only=True)
@@ -109,6 +181,11 @@ class VideoReaderBaseInitConfig(baseNodeCfg.BaseRosNodeInitConfig):
         Optional debug topic name for enqueued frame notifications.
     debug_pub_task_drop_name : str | None
         Optional debug topic name for dropped frame notifications.
+    crop_cfg_path : str | None
+        Optional path to a JSON ROI crop configuration file. When provided,
+        ``RedoxiVideoReaderBase`` lazily resolves and scales the crop region
+        against the first emitted frame's dimensions and attaches it to
+        outgoing frame metadata if not already populated.
     """
 
     # action of the primary output port
@@ -118,6 +195,10 @@ class VideoReaderBaseInitConfig(baseNodeCfg.BaseRosNodeInitConfig):
     create_debug_pub: bool = field(default=True)
     debug_pub_task_enqueue_name: str | None = field(default=None)
     debug_pub_task_drop_name: str | None = field(default=None)
+    crop_cfg_path: str | None = field(
+        default=None,
+        validator=av.optional(av.instance_of(str)),
+    )
 
 
 @define(kw_only=True)

@@ -10,6 +10,7 @@ find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_ros REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
+find_package(pluginlib REQUIRED)
 find_package(redoxi_common_cpp REQUIRED)
 find_package(redoxi_public_msgs REQUIRED)
 find_package(redoxi_common_nodes REQUIRED)
@@ -26,6 +27,53 @@ find_package(redoxi_cmake_utils REQUIRED)
 # Find Boost (header-only)
 find_package(Boost REQUIRED)
 
+# Optional libav (libavformat / libavcodec / libavutil) for hardware-fed demux and SW fallback decode
+find_package(PkgConfig QUIET)
+set(RDX_HAVE_LIBAV 0)
+if(PkgConfig_FOUND)
+  pkg_check_modules(LIBAV QUIET libavformat libavcodec libavutil)
+  if(LIBAV_FOUND)
+    set(RDX_HAVE_LIBAV 1)
+    message(STATUS "redoxi_video_reader: found libav (libavformat/libavcodec/libavutil)")
+  else()
+    message(STATUS "redoxi_video_reader: libav not found; building with portable OpenCV fallback (RDX_HAVE_LIBAV=0)")
+  endif()
+endif()
+
+# Optional libyuv for NEON/SIMD NV12/YUYV color conversion and scaling
+include(CheckCXXSourceCompiles)
+set(RDX_HAVE_LIBYUV 0)
+set(RDX_HAVE_LIBYUV_NV12_SCALE 0)
+set(RDX_HAVE_LIBYUV_YUY2_TO_NV12 0)
+find_path(LIBYUV_INCLUDE_DIR NAMES libyuv.h libyuv/convert_from.h)
+find_library(LIBYUV_LIBRARY NAMES yuv)
+if(LIBYUV_INCLUDE_DIR AND LIBYUV_LIBRARY)
+  set(RDX_HAVE_LIBYUV 1)
+  message(STATUS "redoxi_video_reader: found libyuv (${LIBYUV_LIBRARY})")
+  set(CMAKE_REQUIRED_INCLUDES "${LIBYUV_INCLUDE_DIR}")
+  set(CMAKE_REQUIRED_LIBRARIES "${LIBYUV_LIBRARY}")
+  check_cxx_source_compiles("
+    #include <libyuv/scale.h>
+    int main() {
+      return libyuv::NV12Scale(nullptr, 0, nullptr, 0, 0, 0, nullptr, 0, nullptr, 0, 0, 0, libyuv::kFilterBilinear);
+    }" RDX_CHECK_LIBYUV_NV12_SCALE)
+  if(RDX_CHECK_LIBYUV_NV12_SCALE)
+    set(RDX_HAVE_LIBYUV_NV12_SCALE 1)
+  endif()
+  check_cxx_source_compiles("
+    #include <libyuv/convert.h>
+    int main() {
+      return libyuv::YUY2ToNV12(nullptr, 0, nullptr, 0, nullptr, 0, 0, 0);
+    }" RDX_CHECK_LIBYUV_YUY2_TO_NV12)
+  if(RDX_CHECK_LIBYUV_YUY2_TO_NV12)
+    set(RDX_HAVE_LIBYUV_YUY2_TO_NV12 1)
+  endif()
+  unset(CMAKE_REQUIRED_INCLUDES)
+  unset(CMAKE_REQUIRED_LIBRARIES)
+else()
+  message(STATUS "redoxi_video_reader: libyuv not found; building with OpenCV fallback (RDX_HAVE_LIBYUV=0)")
+endif()
+
 
 set(srcfiles
   src/redoxi_video_reader.cpp
@@ -33,6 +81,13 @@ set(srcfiles
   src/base/VideoReaderBase.cpp
   src/base/VideoReaderBaseTypes.cpp
   src/FFmpegVideoReader.cpp
+  src/backends/Nv12ColorConvert.cpp
+  src/backends/CpuVideoBackends.cpp
+  src/backends/VideoBackendLoader.cpp
+  src/backends/VideoIngestPipeline.cpp
+  src/FileVideoReader.cpp
+  src/IpCameraVideoReader.cpp
+  src/UsbCameraVideoReader.cpp
 )
 
 add_library(redoxi_video_reader ${srcfiles})
@@ -60,11 +115,28 @@ ament_target_dependencies(
   "redoxi_common_nodes"
   "redoxi_shared_memory"
   "rclcpp_components"
+  "pluginlib"
 )
 
-# Causes the visibility macros to use dllexport rather than dllimport,
-# which is appropriate when building the dll but not consuming it.
-target_compile_definitions(redoxi_video_reader PRIVATE "REDOXI_VIDEO_READER_BUILDING_LIBRARY")
+target_compile_definitions(redoxi_video_reader PUBLIC
+  "RDX_HAVE_LIBAV=${RDX_HAVE_LIBAV}"
+  "RDX_HAVE_LIBYUV=${RDX_HAVE_LIBYUV}"
+)
+target_compile_definitions(redoxi_video_reader PRIVATE
+  "REDOXI_VIDEO_READER_BUILDING_LIBRARY"
+  "RDX_HAVE_LIBYUV_NV12_SCALE=${RDX_HAVE_LIBYUV_NV12_SCALE}"
+  "RDX_HAVE_LIBYUV_YUY2_TO_NV12=${RDX_HAVE_LIBYUV_YUY2_TO_NV12}"
+)
+
+if(RDX_HAVE_LIBAV)
+  target_include_directories(redoxi_video_reader PRIVATE ${LIBAV_INCLUDE_DIRS})
+  target_link_libraries(redoxi_video_reader PRIVATE ${LIBAV_LINK_LIBRARIES})
+endif()
+
+if(RDX_HAVE_LIBYUV)
+  target_include_directories(redoxi_video_reader PRIVATE ${LIBYUV_INCLUDE_DIR})
+  target_link_libraries(redoxi_video_reader PRIVATE ${LIBYUV_LIBRARY})
+endif()
 
 install(
   DIRECTORY include/
@@ -126,9 +198,15 @@ create_composable_components(redoxi_video_reader
   PLUGINS
     "redoxi_works::node_pack::video_readers::VideoSourceFromUrl"
     "redoxi_works::node_pack::video_readers::FFmpegVideoReader"
+    "redoxi_works::node_pack::video_readers::FileVideoReader"
+    "redoxi_works::node_pack::video_readers::IpCameraVideoReader"
+    "redoxi_works::node_pack::video_readers::UsbCameraVideoReader"
   EXECUTABLES
     "node_pack_video_readers_VideoSourceFromUrl"
     "node_pack_video_readers_FFmpegVideoReader"
+    "node_pack_video_readers_FileVideoReader"
+    "node_pack_video_readers_IpCameraVideoReader"
+    "node_pack_video_readers_UsbCameraVideoReader"
 )
 
 if(BUILD_TESTING)
@@ -167,6 +245,7 @@ ament_export_dependencies(
   redoxi_common_nodes
   redoxi_shared_memory
   rclcpp_components
+  pluginlib
 )
 
 

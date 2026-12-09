@@ -80,6 +80,25 @@ class RedoxiVideoReaderBase : public common_nodes::OpenCloseNode
     virtual bool get_publish_to_debug_topic() const;
     int64_t get_last_read_frame_number() const;
 
+    /**
+     * @brief Return the number of frames resized by RedoxiVideoReaderBase's TBB cv::resize callback since _open().
+     * @details Pre-scaled readers (e.g., FileVideoReader/IpCameraVideoReader/UsbCameraVideoReader) emit frames
+     *          already matching `output_image_size`, keeping this count at 0.
+     * @return Count of TBB CPU resize invocations since the last `_open()`.
+     */
+    uint64_t get_tbb_resize_count() const noexcept;
+
+    /**
+     * @brief Compute scaled ROI crop JSON string matching VideoReaderFromUrl semantics.
+     * @param raw_crop_json Parsed raw crop JSON authored in source pixel coordinates.
+     * @param source_size Pre-scale source frame dimensions (width x height).
+     * @param requested_output_size Configured output_image_size (-1 preserves aspect/size).
+     * @return Serialized scaled crop JSON string, or empty string if inputs are invalid.
+     */
+    static std::string compute_scaled_crop_json(const nlohmann::json &raw_crop_json,
+                                                const cv::Size &source_size,
+                                                const cv::Size &requested_output_size);
+
   protected: // from base class
     int _open() override;
     int _start() override;
@@ -110,12 +129,25 @@ class RedoxiVideoReaderBase : public common_nodes::OpenCloseNode
     //! callback before a delivery request is enqueued, about to send to any downstream
     //! you can modify the request or enqueue policy here
     //! return 0 if success, otherwise error code
-    virtual int _on_before_request_enqueue(DeliveryRequest_t &request, DeliveryPolicy_t &enqueue_policy)
-    {
-        (void)request;
-        (void)enqueue_policy;
-        return 0;
-    }
+    virtual int _on_before_request_enqueue(DeliveryRequest_t &request, DeliveryPolicy_t &enqueue_policy);
+
+    /**
+     * @brief Record pre-scale source frame dimensions for lazy crop_cfg_path coordinate scaling.
+     * @param source_size Pre-scale frame dimensions (width x height).
+     */
+    void _set_source_frame_size(const cv::Size &source_size) noexcept;
+
+    /**
+     * @brief Get the last recorded pre-scale source frame dimensions (0x0 if unset).
+     * @return Pre-scale frame dimensions.
+     */
+    cv::Size _get_source_frame_size() const noexcept;
+
+    /**
+     * @brief Lazily compute and attach scaled ROI crop JSON to request metadata if empty.
+     * @param request Delivery request whose primary frame metadata will be populated when empty.
+     */
+    void _maybe_attach_crop_metadata(DeliveryRequest_t &request);
 
     /**
      * @brief Create a delivery request from source data
@@ -191,6 +223,13 @@ class RedoxiVideoReaderBase : public common_nodes::OpenCloseNode
     // -1 means not read any frame, increment by each _read_frame()
     // will be reset to -1 when open()
     std::atomic<int64_t> m_last_read_frame_number{-1};
+
+    // count of frames resized inside RedoxiVideoReaderBase's TBB callback since _open()
+    std::atomic<uint64_t> m_tbb_resize_count{0};
+
+    // pre-scale source frame dimensions recorded by pre-scaling subclasses
+    std::atomic<int> m_source_frame_width{0};
+    std::atomic<int> m_source_frame_height{0};
 };
 
 } // namespace redoxi_works::video_readers

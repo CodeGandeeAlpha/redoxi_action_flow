@@ -33,6 +33,14 @@ struct InitConfig : public common_nodes::OpenCloseNode::InitConfig_t {
     std::string debug_pub_task_enqueue_name = "debug_port/task_enqueue";
     std::string debug_pub_task_drop_name = "debug_port/task_drop";
 
+    /**
+     * @brief Optional path to an ROI crop configuration JSON file.
+     * @details When non-empty, RedoxiVideoReaderBase loads the JSON at `_open()`, lazily scales
+     *          the ROI coordinates from source frame dimensions to `output_image_size`, and attaches
+     *          the serialized crop JSON to `frame.metadata.any_data.string_data` when empty.
+     */
+    std::string crop_cfg_path;
+
     //! parse from node, the node must be exactly RedoxiVideoReaderBase, not its subclass
     template <typename Node_t>
     requires std::is_same_v<Node_t, RedoxiVideoReaderBase>
@@ -46,7 +54,8 @@ struct InitConfig : public common_nodes::OpenCloseNode::InitConfig_t {
                          JS_MEMBER(primary_output_spec),
                          JS_MEMBER(create_debug_pub),
                          JS_MEMBER(debug_pub_task_enqueue_name),
-                         JS_MEMBER(debug_pub_task_drop_name));
+                         JS_MEMBER(debug_pub_task_drop_name),
+                         JS_MEMBER(crop_cfg_path));
 };
 
 //! The runtime config for RedoxiVideoReaderBase or its subclass

@@ -1,0 +1,8 @@
+<library path="redoxi_video_reader_rdk">
+  <class type="redoxi_works::video_readers::rdk::RdkMediaCodecDecoder" base_class_type="redoxi_works::video_readers::IVideoDecoder">
+    <description>S100P RDK hardware video decoder using libmultimedia (/dev/vpu H.264/H.265 and /dev/jpu MJPEG/JPEG) with ION NV12 output.</description>
+  </class>
+  <class type="redoxi_works::video_readers::rdk::RdkPymFrameScaler" base_class_type="redoxi_works::video_readers::IFrameScaler">
+    <description>S100P RDK hardware NV12 downscaler using libvpf HB_PYM feedback mode with zero-copy ION handoff.</description>
+  </class>
+</library>
