@@ -1,4 +1,5 @@
 #include <redoxi_shared_memory/SharedMemoryFactory.hpp>
+#include <redoxi_shared_memory/PosixShmClient.hpp>
 #include <redoxi_basic_cpp/logging/ros_logging.hpp>
 #include <cstdlib>
 #include <pluginlib/class_loader.hpp>
@@ -52,18 +53,29 @@ SharedMemoryConfig SharedMemoryFactory::get_default_shm_config(const rclcpp::Nod
 
 int SharedMemoryFactory::destroy_client(std::weak_ptr<SharedMemoryClient> client)
 {
-    if (!client.lock()) {
+    auto locked = client.lock();
+    if (!locked) {
         return -1;
     }
 
-    // look for the client in the cache
-    SharedMemoryConfig config = client.lock()->get_shm_config();
+    // look for the client in the cache by config first
+    SharedMemoryConfig config = locked->get_shm_config();
     auto it = m_clients_by_config.find(config);
     if (it != m_clients_by_config.end()) {
         RDX_INFO_DEV(nullptr, __func__, "removing client of service type {} and region key {} in cache",
                      config.service_type, config.region_key);
         m_clients_by_config.erase(it);
         return 0;
+    }
+
+    // fallback: match by shared_ptr identity in case the client updated its region_key lazily (e.g. posix_shm)
+    for (auto cache_it = m_clients_by_config.begin(); cache_it != m_clients_by_config.end(); ++cache_it) {
+        if (cache_it->second == locked) {
+            RDX_INFO_DEV(nullptr, __func__, "removing client of service type {} by instance identity in cache",
+                         config.service_type);
+            m_clients_by_config.erase(cache_it);
+            return 0;
+        }
     }
 
     RDX_INFO_DEV(nullptr, __func__, "client of service type {} and region key {} not found in cache, skipping",
@@ -148,6 +160,10 @@ std::shared_ptr<SharedMemoryClient> SharedMemoryFactory::_create_client_by_confi
 std::shared_ptr<SharedMemoryClient> SharedMemoryFactory::_create_client_by_service_type(
     const std::string &service_type)
 {
+    if (service_type == config_values::service_types::PosixShm) {
+        return std::make_shared<PosixShmClient>();
+    }
+
     // hold this loader permanently, you should not destroy loader before the program exits
     // static auto loader = pluginlib::ClassLoader<SharedMemoryClient>(ShmBasePackageName, ShmBaseClassName);
     auto &loader = *get_instance().m_impl->loader;

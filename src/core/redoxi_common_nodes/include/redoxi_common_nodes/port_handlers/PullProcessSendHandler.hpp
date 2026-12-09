@@ -197,14 +197,13 @@ class PullProcessSendHandler
             if (process_result != 0) {
                 RDX_INFO_DEV(nullptr, __func__, true, "[msg_uuid={}] Processing input data failed, releasing resource token", msg_uuid_str);
                 release_token(resource_token);
-                if (rclcpp::ok()) {
-                    // only abort the goal if the node is still running
-                    try {
-                        // FIXME: this might throw an exception if the goal on the client side is terminated
-                        // saying: asked to send result for goal that does not exist
-                        RDX_PERF_SCOPE("in_goal_reply");
-                        goal_handle->abort(action_result);
-                    } catch (const std::exception &e) {
+                try {
+                    // Always transition the goal out of EXECUTING even when !rclcpp::ok() so
+                    // ROS 2 Humble's ~ServerGoalHandle() does not throw RCLError and std::terminate().
+                    RDX_PERF_SCOPE("in_goal_reply");
+                    goal_handle->abort(action_result);
+                } catch (const std::exception &e) {
+                    if (rclcpp::ok()) {
 #ifndef RDX_DISABLE_DEBUG
                         RDX_LOG_ERROR(nullptr, __func__, true, "[msg_uuid={}] Failed to mark goal as aborted: {}", msg_uuid_str, e.what());
 #else
@@ -233,14 +232,13 @@ class PullProcessSendHandler
             if (!sent) {
                 RDX_INFO_DEV(nullptr, __func__, true, "[msg_uuid={}] Failed to send data to output port, releasing resource token", msg_uuid_str);
                 release_token(resource_token);
-                if (rclcpp::ok()) {
-                    // only succeed the goal if the node is still running
-                    try {
-                        // FIXME: this might throw an exception if the goal on the client side is terminated
-                        // saying: asked to send result for goal that does not exist
-                        RDX_PERF_SCOPE("in_goal_reply");
-                        goal_handle->succeed(action_result);
-                    } catch (const std::exception &e) {
+                try {
+                    // Always transition the goal out of EXECUTING even when !rclcpp::ok() so
+                    // ROS 2 Humble's ~ServerGoalHandle() does not throw RCLError and std::terminate().
+                    RDX_PERF_SCOPE("in_goal_reply");
+                    goal_handle->succeed(action_result);
+                } catch (const std::exception &e) {
+                    if (rclcpp::ok()) {
 #ifndef RDX_DISABLE_DEBUG
                         RDX_LOG_ERROR(nullptr, __func__, true, "[msg_uuid={}] Failed to mark goal as success: {}", msg_uuid_str, e.what());
 #else
@@ -261,12 +259,13 @@ class PullProcessSendHandler
 
         // done
         RDX_INFO_DEV(nullptr, __func__, true, "[msg_uuid={}] Done, marking goal as success", msg_uuid_str);
-        if (rclcpp::ok()) {
-            // only succeed the goal if the node is still running
-            try {
-                RDX_PERF_SCOPE("in_goal_reply");
-                goal_handle->succeed(action_result);
-            } catch (const std::exception &e) {
+        try {
+            // Always transition the goal out of EXECUTING even when !rclcpp::ok() so
+            // ROS 2 Humble's ~ServerGoalHandle() does not throw RCLError and std::terminate().
+            RDX_PERF_SCOPE("in_goal_reply");
+            goal_handle->succeed(action_result);
+        } catch (const std::exception &e) {
+            if (rclcpp::ok()) {
 #ifndef RDX_DISABLE_DEBUG
                 RDX_LOG_ERROR(nullptr, __func__, true, "[msg_uuid={}] Failed to mark goal as success: {}", msg_uuid_str, e.what());
 #else

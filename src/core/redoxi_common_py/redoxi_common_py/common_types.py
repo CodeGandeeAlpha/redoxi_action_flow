@@ -11,6 +11,7 @@ __all__ = [
     "DropStrategy",
     "FramePayloadPolicy",
     "ImageSize",
+    "InterProcessPayloadPolicy",
     "JsonConvertible",
     "RedoxiTimeUnit",
 ]
@@ -82,6 +83,27 @@ class FramePayloadPolicy(str, Enum):
     Detach = "detach"
 
 
+class InterProcessPayloadPolicy(str, Enum):
+    """Policy controlling how outgoing frame payloads cross inter-process edges.
+
+    Attributes
+    ----------
+    Auto : str
+        Use daemonless POSIX shared memory on local inter-process edges when
+        enabled at runtime, falling back to inline ROS serialization when
+        disabled or unavailable (default).
+    SharedMemory : str
+        Prefer POSIX shared-memory token transport on inter-process edges.
+    RosSerialized : str
+        Force inline ROS-serialized ``raw_image`` payloads with cleared
+        shared-memory tokens (for remote hosts, debugging, or non-SHM peers).
+    """
+
+    Auto = "auto"
+    SharedMemory = "shared_memory"
+    RosSerialized = "ros_serialized"
+
+
 @define(kw_only=True)
 class ImageSize(JsonConvertible):
     """Image dimensions corresponding to ``cv::Size`` in OpenCV.
@@ -123,6 +145,8 @@ class DefaultSettings:
         Default drop policy when downstream capacity is saturated.
     frame_payload_policy : FramePayloadPolicy
         Default policy for outgoing frame pixel payloads.
+    inter_process_payload_policy : InterProcessPayloadPolicy
+        Default policy for outgoing frame payloads on inter-process edges.
     image_encoding : str
         Default image color encoding string.
     max_in_flight : int
@@ -143,6 +167,9 @@ class DefaultSettings:
     delivery_precondition: DeliveryPrecondition = DeliveryPrecondition.DontCare
     drop_strategy: DropStrategy = DropStrategy.NoDrop
     frame_payload_policy: FramePayloadPolicy = FramePayloadPolicy.Keep
+    inter_process_payload_policy: InterProcessPayloadPolicy = (
+        InterProcessPayloadPolicy.Auto
+    )
     image_encoding: str = "rgb8"
     max_in_flight: int = 4
     in_flight_watchdog_timeout: int = 10_000_000

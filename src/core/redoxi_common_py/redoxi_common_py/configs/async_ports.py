@@ -12,6 +12,7 @@ from redoxi_common_py.common_types import (
     DropStrategy,
     FramePayloadPolicy,
     ImageSize,
+    InterProcessPayloadPolicy,
     JsonConvertible,
     RedoxiTimeUnit,
 )
@@ -136,6 +137,10 @@ class DownstreamSpec(commonTypes.JsonConvertible):
     frame_payload_policy : FramePayloadPolicy
         Policy governing whether outgoing frame pixel payloads are kept
         (``FramePayloadPolicy.Keep``) or detached (``FramePayloadPolicy.Detach``).
+    inter_process_payload_policy : InterProcessPayloadPolicy
+        Policy governing how outgoing ``Keep`` frame pixel payloads cross
+        inter-process ROS 2 Action edges (``Auto``, ``SharedMemory``, or
+        ``RosSerialized``, defaulting to ``InterProcessPayloadPolicy.Auto``).
     max_in_flight : int
         Maximum number of concurrently active goals allowed on this downstream
         sliding window. Must be a positive integer (defaults to ``4``).
@@ -165,6 +170,10 @@ class DownstreamSpec(commonTypes.JsonConvertible):
     frame_payload_policy: commonTypes.FramePayloadPolicy = field(
         default=commonTypes.FramePayloadPolicy.Keep,
         validator=av.instance_of(commonTypes.FramePayloadPolicy),
+    )
+    inter_process_payload_policy: commonTypes.InterProcessPayloadPolicy = field(
+        default=commonTypes.DefaultSettings.inter_process_payload_policy,
+        validator=av.instance_of(commonTypes.InterProcessPayloadPolicy),
     )
     max_in_flight: int = field(
         default=commonTypes.DefaultSettings.max_in_flight,
@@ -209,6 +218,7 @@ _REEXPORTS = (
     DropStrategy,
     FramePayloadPolicy,
     ImageSize,
+    InterProcessPayloadPolicy,
     JsonConvertible,
     RedoxiTimeUnit,
 )

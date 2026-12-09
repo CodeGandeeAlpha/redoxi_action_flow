@@ -14,6 +14,13 @@ struct InProcFrameEntry;
 } // namespace redoxi_works::inproc
 #endif
 
+#if RDX_ENABLE_INTER_PROCESS
+namespace redoxi_works::shared_memory
+{
+class PosixShmLeaseHandle;
+} // namespace redoxi_works::shared_memory
+#endif
+
 namespace redoxi_works::options
 {
 
@@ -54,6 +61,16 @@ struct REDOXI_COMMON_CPP_PUBLIC MessageStorageOptions {
      *          handles into this vector so the caller retains ownership of the stored frame entry.
      */
     std::vector<std::shared_ptr<const inproc::InProcFrameEntry>> *inproc_lease_collector = nullptr;
+#endif
+
+#if RDX_ENABLE_INTER_PROCESS
+    /**
+     * @brief Optional explicit lease collector for POSIX SHM frames outside an active PosixShmLeaseScope.
+     * @details When non-null, FrameMediator::to_frame_msg() appends acquired/created PosixShmFrameLease
+     *          handles into this vector so the caller retains ownership of the published or passed-through
+     *          POSIX shared-memory slot.
+     */
+    std::vector<std::shared_ptr<const shared_memory::PosixShmLeaseHandle>> *posix_shm_lease_collector = nullptr;
 #endif
 };
 

@@ -26,6 +26,11 @@
 #include <redoxi_common_cpp/image_proc/frame_payload_utils.hpp>
 #include <redoxi_common_cpp/inproc/InProcFrameStore.hpp>
 #include <redoxi_common_cpp/inproc/inproc_token_utils.hpp>
+#if RDX_ENABLE_INTER_PROCESS
+#include <redoxi_shared_memory/PosixShmManager.hpp>
+#include <redoxi_common_cpp/posix_shm/PosixShmLeaseScope.hpp>
+#include <redoxi_common_cpp/posix_shm/posix_shm_token_utils.hpp>
+#endif
 #include <redoxi_common_cpp/ros_utils/SyncActionSender.hpp>
 
 #include <redoxi_common_nodes/redoxi_common_nodes.hpp>
@@ -63,6 +68,10 @@ class AsyncActionOutputPort : public IStartStopProtocol
         // Wake any blocked window/backoff/enqueue waits before stopping and joining the delivery worker
         abort_waiting();
         _stop_delivery_worker();
+        try {
+            _release_all_in_flight_entries();
+        } catch (...) {
+        }
     }
 
     using MasterSpec_t = TSpec; // master specification of this port
@@ -108,6 +117,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
         std::weak_ptr<inproc::InProcActionEndpoint<ActionType_t>> inproc_endpoint;
         std::vector<inproc::InProcFrameLease> frame_leases;
 #endif
+#if RDX_ENABLE_INTER_PROCESS
+        std::vector<shared_memory::PosixShmFrameLease> shm_leases;
+#endif
         std::shared_ptr<ResultPromise_t> result_promise;
         ResultCallback_t user_result_callback;
     };
@@ -117,7 +129,18 @@ class AsyncActionOutputPort : public IStartStopProtocol
 #if RDX_ENABLE_INTRA_PROCESS
         std::vector<inproc::InProcFrameLease> pinned_leases;
 #endif
+#if RDX_ENABLE_INTER_PROCESS
+        std::vector<shared_memory::PosixShmFrameLease> pinned_shm_leases;
+#endif
     };
+
+#if RDX_ENABLE_INTER_PROCESS
+    enum class ExternalKeepTransport : uint8_t {
+        None = 0,
+        PosixShm = 1,
+        InlineDds = 2,
+    };
+#endif
 
 #if RDX_ENABLE_INTRA_PROCESS
     struct DownstreamBindingState {
@@ -265,6 +288,11 @@ class AsyncActionOutputPort : public IStartStopProtocol
         // Pin any "inproc" tokens referenced by the request BEFORE try_push_request() returns
         // (and therefore before upstream PullProcessSendHandler calls succeed() on the source goal).
         inproc::pin_request_inproc_tokens(request, item.pinned_leases);
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+        // Pin any "posix_shm" tokens referenced by the request BEFORE try_push_request() returns
+        // (and therefore before upstream PullProcessSendHandler calls succeed() on the source goal).
+        (void)posix_shm::pin_request_shm_tokens(request, item.pinned_shm_leases);
 #endif
         {
             std::lock_guard<std::mutex> lock(m_queue_mutex);
@@ -612,6 +640,10 @@ class AsyncActionOutputPort : public IStartStopProtocol
         // drain remaining tasks (or exit immediately if abort_waiting() was called) and join worker
         _stop_delivery_worker();
 
+        // release any still-in-flight entries so cyclic goal_handle -> result_callback -> entry
+        // references and pinned SHM/in-proc leases drop deterministically before stop() returns
+        _release_all_in_flight_entries();
+
         // custom stop logic
         {
             auto ret = _stop();
@@ -655,6 +687,54 @@ class AsyncActionOutputPort : public IStartStopProtocol
             return true;
         }
         return _has_pixel_consuming_publisher();
+    }
+
+    /**
+     * @brief Query whether any non-Detach downstream currently resolves to a live co-located in-process peer.
+     * @return True when RDX_ENABLE_INTRA_PROCESS is enabled and at least one Keep downstream resolves in-process.
+     */
+    bool has_inproc_keep_downstream()
+    {
+#if RDX_ENABLE_INTRA_PROCESS
+        _ensure_downstream_bindings_initialized();
+        for (size_t i = 0; i < m_downstreams.size(); ++i) {
+            if (m_downstreams[i].get_downstream_spec().get_frame_payload_policy() == FramePayloadPolicy::Detach) {
+                continue;
+            }
+            if (_resolve_inproc_endpoint(i) != nullptr) {
+                return true;
+            }
+        }
+#endif
+        return false;
+    }
+
+    /**
+     * @brief Query whether any non-Detach out-of-process downstream resolves to POSIX shared-memory transport.
+     * @return True when RDX_ENABLE_INTER_PROCESS is enabled and at least one non-in-process Keep downstream
+     *         selects POSIX shared memory (SharedMemory, or Auto with runtime POSIX SHM enabled).
+     */
+    bool has_posix_shm_keep_downstream()
+    {
+#if RDX_ENABLE_INTER_PROCESS
+#    if RDX_ENABLE_INTRA_PROCESS
+        _ensure_downstream_bindings_initialized();
+#    endif
+        for (size_t i = 0; i < m_downstreams.size(); ++i) {
+            if (m_downstreams[i].get_downstream_spec().get_frame_payload_policy() == FramePayloadPolicy::Detach) {
+                continue;
+            }
+#    if RDX_ENABLE_INTRA_PROCESS
+            if (_resolve_inproc_endpoint(i) != nullptr) {
+                continue;
+            }
+#    endif
+            if (_should_use_posix_shm_for_external(m_downstreams[i])) {
+                return true;
+            }
+        }
+#endif
+        return false;
     }
 
     // get the init config
@@ -1019,6 +1099,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
 #if RDX_ENABLE_INTRA_PROCESS
                     inproc::materialize_goal_inproc_frames(target_pub_msg);
 #endif
+#if RDX_ENABLE_INTER_PROCESS
+                    posix_shm::materialize_goal_to_raw(target_pub_msg);
+#endif
                     pub->publish(target_pub_msg);
                 }
             }
@@ -1276,23 +1359,52 @@ class AsyncActionOutputPort : public IStartStopProtocol
         using EndpointPtr_t = std::shared_ptr<inproc::InProcActionEndpoint<ActionType_t>>;
         std::vector<EndpointPtr_t> resolved_endpoints(m_downstreams.size());
         bool has_inproc_keep = false;
-        bool has_dds_keep = false;
         size_t inproc_keep_count = 0;
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+        std::vector<ExternalKeepTransport> ds_ext_transport(
+            m_downstreams.size(), ExternalKeepTransport::None);
+        bool has_shm_keep = false;
+#    if RDX_ENABLE_INTRA_PROCESS
+        bool has_inline_dds_keep = false;
+#    endif
+#endif
         for (size_t i = 0; i < m_downstreams.size(); ++i) {
+#if RDX_ENABLE_INTRA_PROCESS
             resolved_endpoints[i] = _resolve_inproc_endpoint(i);
+#endif
             const bool is_keep =
                 (m_downstreams[i].get_downstream_spec().get_frame_payload_policy() != FramePayloadPolicy::Detach);
-            if (is_keep) {
-                if (resolved_endpoints[i] != nullptr) {
-                    has_inproc_keep = true;
-                    ++inproc_keep_count;
-                } else {
-                    has_dds_keep = true;
-                }
+            if (!is_keep) {
+                continue;
             }
+#if RDX_ENABLE_INTRA_PROCESS
+            if (resolved_endpoints[i] != nullptr) {
+                has_inproc_keep = true;
+                ++inproc_keep_count;
+                continue;
+            }
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+            if (_should_use_posix_shm_for_external(m_downstreams[i])) {
+                ds_ext_transport[i] = ExternalKeepTransport::PosixShm;
+                has_shm_keep = true;
+            } else {
+                ds_ext_transport[i] = ExternalKeepTransport::InlineDds;
+#    if RDX_ENABLE_INTRA_PROCESS
+                has_inline_dds_keep = true;
+#    endif
+            }
+#endif
         }
 
+#if RDX_ENABLE_INTRA_PROCESS
         std::vector<inproc::InProcFrameLease> task_inproc_leases;
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+        std::vector<shared_memory::PosixShmFrameLease> task_shm_leases;
+#endif
+#if RDX_ENABLE_INTRA_PROCESS
         if (!pure_detach && has_inproc_keep) {
             inproc::InProcLeaseScope lease_scope;
             _create_target_data_with_policy(
@@ -1301,21 +1413,45 @@ class AsyncActionOutputPort : public IStartStopProtocol
             // Also pin any pre-existing "inproc" tokens copied directly without FrameMediator::to_frame_msg()
             // (e.g., DocumentOutputSpec and GetTrackTargetsOutputSpec struct copies).
             inproc::pin_goal_inproc_tokens(target_data.get_goal(), task_inproc_leases);
-        } else {
+#    if RDX_ENABLE_INTER_PROCESS
+            if (posix_shm::goal_has_posix_shm_tokens(target_data.get_goal())) {
+                (void)_pin_missing_goal_shm_tokens(target_data.get_goal(), task_shm_leases);
+            }
+#    endif
+        } else
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+        if (!pure_detach && has_shm_keep) {
+            _hint_posix_shm_node_name();
+            posix_shm::PosixShmLeaseScope shm_scope;
+            _create_target_data_with_policy(
+                target_data, task.get_request(), FramePayloadPolicy::Keep);
+            task_shm_leases = shm_scope.take_leases();
+            // Pin any pre-existing "posix_shm" tokens copied directly via struct-copy specs
+            // (e.g., DocumentOutputSpec and GetTrackTargetsOutputSpec) without re-acquiring
+            // slots already owned by shm_scope.
+            (void)_pin_missing_goal_shm_tokens(target_data.get_goal(), task_shm_leases);
+#    if RDX_ENABLE_INTRA_PROCESS
+            inproc::pin_goal_inproc_tokens(target_data.get_goal(), task_inproc_leases);
+#    endif
+        } else
+#endif
+        {
             _create_target_data_with_policy(
                 target_data,
                 task.get_request(),
                 pure_detach ? FramePayloadPolicy::Detach : FramePayloadPolicy::Keep);
             if (!pure_detach) {
+#if RDX_ENABLE_INTRA_PROCESS
                 inproc::pin_goal_inproc_tokens(target_data.get_goal(), task_inproc_leases);
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+                if (posix_shm::goal_has_posix_shm_tokens(target_data.get_goal())) {
+                    (void)_pin_missing_goal_shm_tokens(target_data.get_goal(), task_shm_leases);
+                }
+#endif
             }
         }
-#else
-        _create_target_data_with_policy(
-            target_data,
-            task.get_request(),
-            pure_detach ? FramePayloadPolicy::Detach : FramePayloadPolicy::Keep);
-#endif
 #ifdef RDX_ENABLE_PERF_PROFILE
         const int64_t _rdx_target_fn = ::redoxi_works::perf_detail::extract_goal_frame_num(target_data.get_goal());
         if (_rdx_target_fn >= 0) {
@@ -1332,6 +1468,11 @@ class AsyncActionOutputPort : public IStartStopProtocol
 #if RDX_ENABLE_INTRA_PROCESS
             if (!pure_detach) {
                 inproc::pin_goal_inproc_tokens(target_data.get_goal(), task_inproc_leases);
+            }
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+            if (!pure_detach && posix_shm::goal_has_posix_shm_tokens(target_data.get_goal())) {
+                (void)_pin_missing_goal_shm_tokens(target_data.get_goal(), task_shm_leases);
             }
 #endif
         }
@@ -1372,20 +1513,30 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 };
             std::optional<TargetData_t> detached_target_data;
 #if RDX_ENABLE_INTRA_PROCESS
-            std::optional<TargetData_t> dds_target_data;
-            bool dds_materialized_in_place = false;
             std::shared_ptr<const typename ActionType_t::Goal> shared_inproc_keep_goal;
             std::shared_ptr<const typename ActionType_t::Goal> shared_inproc_detach_goal;
             static const std::vector<inproc::InProcFrameLease> kEmptyLeases;
             const bool can_move_keep_goal =
                 !pure_detach &&
                 has_inproc_keep &&
-                !has_dds_keep &&
+#    if RDX_ENABLE_INTER_PROCESS
+                !has_shm_keep &&
+                !has_inline_dds_keep &&
+#    endif
                 !m_has_detach_downstream &&
                 inproc_keep_count == 1 &&
                 !m_cb_on_deliver_to_downstream_finish &&
                 !m_cb_on_deliver_task_finish &&
                 !get_publish_to_debug_topic();
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+            std::optional<TargetData_t> shm_target_data;
+            std::vector<shared_memory::PosixShmFrameLease> shm_target_leases;
+            bool shm_materialization_attempted = false;
+            bool shm_materialization_failed = false;
+            std::optional<TargetData_t> inline_dds_target_data;
+            bool inline_materialized_in_place = false;
+            static const std::vector<shared_memory::PosixShmFrameLease> kEmptyShmLeases;
 #endif
 
             // deliver to all downstreams, if any delivery succeeds, the result is regarded as success
@@ -1417,8 +1568,49 @@ class AsyncActionOutputPort : public IStartStopProtocol
 #if RDX_ENABLE_INTRA_PROCESS
                 std::shared_ptr<const typename ActionType_t::Goal> ds_inproc_goal;
                 const std::vector<inproc::InProcFrameLease> *ds_inproc_leases = &kEmptyLeases;
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+                const std::vector<shared_memory::PosixShmFrameLease> *ds_shm_leases = &kEmptyShmLeases;
+                bool ds_allow_shm_materialization = true;
+
+                auto select_inline_dds_target = [&]() {
+                    const bool target_has_tokens =
+#    if RDX_ENABLE_INTRA_PROCESS
+                        inproc::goal_has_inproc_tokens(target_data.get_goal()) ||
+#    endif
+                        posix_shm::goal_has_posix_shm_tokens(target_data.get_goal());
+                    if (!target_has_tokens) {
+                        ds_target_ptr = &target_data;
+                    } else if (
+#    if RDX_ENABLE_INTRA_PROCESS
+                        has_inproc_keep ||
+#    endif
+                        has_shm_keep) {
+                        if (!inline_dds_target_data.has_value()) {
+                            inline_dds_target_data.emplace(target_data);
+#    if RDX_ENABLE_INTRA_PROCESS
+                            inproc::materialize_goal_inproc_frames(inline_dds_target_data->get_goal());
+#    endif
+                            posix_shm::materialize_goal_to_raw(inline_dds_target_data->get_goal());
+                        }
+                        ds_target_ptr = &inline_dds_target_data.value();
+                    } else {
+                        if (!inline_materialized_in_place) {
+#    if RDX_ENABLE_INTRA_PROCESS
+                            inproc::materialize_goal_inproc_frames(target_data.get_goal());
+#    endif
+                            posix_shm::materialize_goal_to_raw(target_data.get_goal());
+                            inline_materialized_in_place = true;
+                        }
+                        ds_target_ptr = &target_data;
+                    }
+                    ds_shm_leases = &kEmptyShmLeases;
+                    ds_allow_shm_materialization = false;
+                };
+#endif
 
                 if (pure_detach || ds_is_detach) {
+#if RDX_ENABLE_INTRA_PROCESS
                     if (resolved_endpoints[ds_idx] != nullptr) {
                         if (!shared_inproc_detach_goal) {
                             shared_inproc_detach_goal =
@@ -1426,7 +1618,14 @@ class AsyncActionOutputPort : public IStartStopProtocol
                         }
                         ds_inproc_goal = shared_inproc_detach_goal;
                     }
-                } else if (resolved_endpoints[ds_idx] != nullptr) {
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+                    ds_shm_leases = &kEmptyShmLeases;
+                    ds_allow_shm_materialization = false;
+#endif
+                }
+#if RDX_ENABLE_INTRA_PROCESS
+                else if (resolved_endpoints[ds_idx] != nullptr) {
                     if (!shared_inproc_keep_goal) {
                         if (can_move_keep_goal) {
                             shared_inproc_keep_goal =
@@ -1438,32 +1637,75 @@ class AsyncActionOutputPort : public IStartStopProtocol
                     }
                     ds_inproc_goal = shared_inproc_keep_goal;
                     ds_inproc_leases = &task_inproc_leases;
-                } else {
+#    if RDX_ENABLE_INTER_PROCESS
+                    ds_shm_leases = &task_shm_leases;
+                    ds_allow_shm_materialization = true;
+#    endif
+                }
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+                else if (ds_ext_transport[ds_idx] == ExternalKeepTransport::PosixShm) {
+#    if RDX_ENABLE_INTRA_PROCESS
                     ds_inproc_leases = nullptr;
-                    // External DDS Keep downstream: lazily materialize any "inproc" tokens into inline raw_image.
-                    if (has_inproc_keep) {
-                        if (!dds_target_data.has_value()) {
-                            dds_target_data.emplace(target_data);
-                            inproc::materialize_goal_inproc_frames(dds_target_data->get_goal());
+#    endif
+                    const bool target_needs_shm_conversion =
+#    if RDX_ENABLE_INTRA_PROCESS
+                        inproc::goal_has_inproc_tokens(target_data.get_goal()) ||
+#    endif
+                        _goal_has_inline_raw_image(target_data.get_goal());
+                    if (!target_needs_shm_conversion) {
+                        ds_target_ptr = &target_data;
+                        ds_shm_leases = &task_shm_leases;
+                    } else {
+                        if (!shm_materialization_attempted) {
+                            shm_materialization_attempted = true;
+                            _hint_posix_shm_node_name();
+                            shm_target_data.emplace(target_data);
+                            const int mat_ret = posix_shm::materialize_goal_to_posix_shm(
+                                shm_target_data->get_goal(), shm_target_leases);
+                            if (mat_ret != 0) {
+                                shm_materialization_failed = true;
+                                shm_target_data.reset();
+                                shm_target_leases.clear();
+                                RDX_LOG_WARN(
+                                    m_node_logger, __func__, false,
+                                    "POSIX SHM materialization failed (ret={}); falling back to inline RosSerialized DDS payload",
+                                    mat_ret);
+                            }
                         }
-                        ds_target_ptr = &dds_target_data.value();
-                    } else if (!dds_materialized_in_place &&
-                               inproc::goal_has_inproc_tokens(target_data.get_goal())) {
-                        inproc::materialize_goal_inproc_frames(target_data.get_goal());
-                        dds_materialized_in_place = true;
+                        if (!shm_materialization_failed && shm_target_data.has_value()) {
+                            ds_target_ptr = &shm_target_data.value();
+                            ds_shm_leases = &shm_target_leases;
+                        } else {
+                            select_inline_dds_target();
+                        }
                     }
+                } else if (ds_ext_transport[ds_idx] == ExternalKeepTransport::InlineDds) {
+#    if RDX_ENABLE_INTRA_PROCESS
+                    ds_inproc_leases = nullptr;
+#    endif
+                    select_inline_dds_target();
+                }
+#endif
+#if RDX_ENABLE_INTRA_PROCESS && !RDX_ENABLE_INTER_PROCESS
+                else {
+                    ds_inproc_leases = nullptr;
                 }
 #endif
 
                 SendResult_t result_for_ds;
-#if RDX_ENABLE_INTRA_PROCESS
                 auto ret = _deliver_data_with_retry_impl(
                     &result_for_ds, *ds_target_ptr, ds, task.get_request(), request_delivery_policy,
-                    ds_idx, ds_inproc_goal, ds_inproc_leases);
-#else
-                auto ret = _deliver_data_with_retry(&result_for_ds, *ds_target_ptr,
-                                                    ds, task.get_request(), request_delivery_policy);
+                    ds_idx
+#if RDX_ENABLE_INTRA_PROCESS
+                    ,
+                    ds_inproc_goal, ds_inproc_leases
 #endif
+#if RDX_ENABLE_INTER_PROCESS
+                    ,
+                    ds_shm_leases, ds_allow_shm_materialization
+#endif
+                );
 
                 // notify the callback (task_inproc_leases remain pinned across this callback)
                 if (m_cb_on_deliver_to_downstream_finish) {
@@ -1507,18 +1749,21 @@ class AsyncActionOutputPort : public IStartStopProtocol
                                  const DeliveryRequest_t &request,
                                  const DeliveryPolicy_t *prefer_delivery_policy = nullptr)
     {
+        return _deliver_data_with_retry_impl(
+            output_result, target_data, ds, request, prefer_delivery_policy,
+            _find_downstream_index(ds)
 #if RDX_ENABLE_INTRA_PROCESS
-        return _deliver_data_with_retry_impl(
-            output_result, target_data, ds, request, prefer_delivery_policy,
-            _find_downstream_index(ds), nullptr, nullptr);
-#else
-        return _deliver_data_with_retry_impl(
-            output_result, target_data, ds, request, prefer_delivery_policy,
-            _find_downstream_index(ds));
+            ,
+            nullptr, nullptr
 #endif
+#if RDX_ENABLE_INTER_PROCESS
+            ,
+            nullptr, true
+#endif
+        );
     }
 
-    //! Internal delivery loop supporting both direct intra-process dispatch and ROS 2 DDS fallback
+    //! Internal delivery loop supporting both direct intra-process dispatch and ROS 2 DDS / POSIX SHM delivery
     int _deliver_data_with_retry_impl(
         SendResult_t *output_result,
         TargetData_t &target_data,
@@ -1530,6 +1775,11 @@ class AsyncActionOutputPort : public IStartStopProtocol
         ,
         const std::shared_ptr<const typename ActionType_t::Goal> &prebuilt_inproc_goal,
         const std::vector<inproc::InProcFrameLease> *prebound_inproc_leases
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+        ,
+        const std::vector<shared_memory::PosixShmFrameLease> *prebound_shm_leases,
+        bool allow_shm_materialization
 #endif
     )
     {
@@ -1743,11 +1993,33 @@ class AsyncActionOutputPort : public IStartStopProtocol
                         leases_ptr = &fallback_leases;
                     }
 
-                    if (entry && !leases_ptr->empty() && !entry->completed.load(std::memory_order_acquire)) {
-                        std::lock_guard<std::mutex> lock(m_window_state->mutex);
-                        if (!entry->completed.load(std::memory_order_acquire)) {
-                            entry->is_inproc = true;
-                            entry->frame_leases = *leases_ptr;
+#    if RDX_ENABLE_INTER_PROCESS
+                    std::vector<shared_memory::PosixShmFrameLease> inproc_shm_leases;
+                    if (ds.get_downstream_spec().get_frame_payload_policy() != FramePayloadPolicy::Detach &&
+                        posix_shm::goal_has_posix_shm_tokens(*goal_ptr)) {
+                        if (prebound_shm_leases != nullptr) {
+                            inproc_shm_leases = *prebound_shm_leases;
+                        }
+                        (void)_pin_missing_goal_shm_tokens(*goal_ptr, inproc_shm_leases);
+                    }
+#    endif
+
+                    if (entry && !entry->completed.load(std::memory_order_acquire)) {
+                        const bool has_any_leases =
+                            !leases_ptr->empty()
+#    if RDX_ENABLE_INTER_PROCESS
+                            || !inproc_shm_leases.empty()
+#    endif
+                            ;
+                        if (has_any_leases) {
+                            std::lock_guard<std::mutex> lock(m_window_state->mutex);
+                            if (!entry->completed.load(std::memory_order_acquire)) {
+                                entry->is_inproc = true;
+                                entry->frame_leases = *leases_ptr;
+#    if RDX_ENABLE_INTER_PROCESS
+                                entry->shm_leases = std::move(inproc_shm_leases);
+#    endif
+                            }
                         }
                     }
 
@@ -1760,20 +2032,123 @@ class AsyncActionOutputPort : public IStartStopProtocol
                     result.response_code = ActionDownstreamResponse::TIMEOUT;
                 }
 #    endif
-                else {
-                    if (inproc::goal_has_inproc_tokens(target_data.get_goal())) {
-                        TargetData_t materialized_copy = target_data;
-                        inproc::materialize_goal_inproc_frames(materialized_copy.get_goal());
-                        result = _send_data_to_downstream(
-                            materialized_copy, ds, send_timeout, wrapped_options, timeout_callback);
-                    } else {
-                        result = _send_data_to_downstream(
-                            target_data, ds, send_timeout, wrapped_options, timeout_callback);
+                else
+#endif // RDX_ENABLE_INTRA_PROCESS
+                {
+#if RDX_ENABLE_INTER_PROCESS
+                    const bool ds_is_detach =
+                        (ds.get_downstream_spec().get_frame_payload_policy() == FramePayloadPolicy::Detach);
+                    const bool want_posix_shm =
+                        !ds_is_detach && allow_shm_materialization && _should_use_posix_shm_for_external(ds);
+
+                    std::optional<TargetData_t> rebound_target;
+                    std::vector<shared_memory::PosixShmFrameLease> attempt_shm_leases;
+                    const TargetData_t *send_target_ptr = &target_data;
+
+#    if RDX_ENABLE_INTRA_PROCESS
+                    // If can_move_keep_goal moved target_data.get_goal() into prebuilt_inproc_goal and the
+                    // in-process peer then disappeared before retry, restore the goal from prebuilt_inproc_goal.
+                    if (prebuilt_inproc_goal) {
+                        rebound_target.emplace(*prebuilt_inproc_goal);
+                        send_target_ptr = &rebound_target.value();
                     }
-                }
+                    const bool has_inproc_tokens = inproc::goal_has_inproc_tokens(send_target_ptr->get_goal());
+#    else
+                    constexpr bool has_inproc_tokens = false;
+#    endif
+                    const bool has_shm_tokens = posix_shm::goal_has_posix_shm_tokens(send_target_ptr->get_goal());
+
+                    if (has_inproc_tokens) {
+                        if (!rebound_target.has_value()) {
+                            rebound_target.emplace(*send_target_ptr);
+                        }
+                        if (want_posix_shm) {
+                            _hint_posix_shm_node_name();
+                            const int mat_ret = posix_shm::materialize_goal_to_posix_shm(
+                                rebound_target->get_goal(), attempt_shm_leases);
+                            if (mat_ret != 0) {
+                                RDX_LOG_WARN(
+                                    m_node_logger, __func__, false,
+                                    "POSIX SHM materialization failed on DDS rebind (ret={}); falling back to inline RosSerialized",
+                                    mat_ret);
+                                attempt_shm_leases.clear();
+#    if RDX_ENABLE_INTRA_PROCESS
+                                if (prebuilt_inproc_goal) {
+                                    rebound_target.emplace(*prebuilt_inproc_goal);
+                                } else {
+                                    rebound_target.emplace(target_data);
+                                }
+                                inproc::materialize_goal_inproc_frames(rebound_target->get_goal());
+#    else
+                                rebound_target.emplace(target_data);
+#    endif
+                                posix_shm::materialize_goal_to_raw(rebound_target->get_goal());
+                            }
+                        } else {
+#    if RDX_ENABLE_INTRA_PROCESS
+                            inproc::materialize_goal_inproc_frames(rebound_target->get_goal());
+#    endif
+                            posix_shm::materialize_goal_to_raw(rebound_target->get_goal());
+                        }
+                        send_target_ptr = &rebound_target.value();
+                    } else if (!_should_use_posix_shm_for_external(ds) && has_shm_tokens) {
+                        if (!rebound_target.has_value()) {
+                            rebound_target.emplace(*send_target_ptr);
+                        }
+                        posix_shm::materialize_goal_to_raw(rebound_target->get_goal());
+                        send_target_ptr = &rebound_target.value();
+                    } else if (want_posix_shm && !has_shm_tokens &&
+                               _goal_has_inline_raw_image(send_target_ptr->get_goal())) {
+                        if (!rebound_target.has_value()) {
+                            rebound_target.emplace(*send_target_ptr);
+                        }
+                        _hint_posix_shm_node_name();
+                        const int mat_ret = posix_shm::materialize_goal_to_posix_shm(
+                            rebound_target->get_goal(), attempt_shm_leases);
+                        if (mat_ret == 0) {
+                            send_target_ptr = &rebound_target.value();
+                        } else {
+                            RDX_LOG_WARN(
+                                m_node_logger, __func__, false,
+                                "POSIX SHM materialization failed before DDS send (ret={}); falling back to inline RosSerialized",
+                                mat_ret);
+                            attempt_shm_leases.clear();
+                            rebound_target.reset();
+#    if RDX_ENABLE_INTRA_PROCESS
+                            if (prebuilt_inproc_goal) {
+                                rebound_target.emplace(*prebuilt_inproc_goal);
+                                send_target_ptr = &rebound_target.value();
+                            } else {
+                                send_target_ptr = &target_data;
+                            }
+#    else
+                            send_target_ptr = &target_data;
+#    endif
+                        }
+                    }
+
+                    // Pin POSIX SHM leases onto InFlightEntry BEFORE calling _send_data_to_downstream()
+                    // so the slot stays live until REJECTED/error, terminal result_callback, or watchdog reclaim.
+                    if (!ds_is_detach && posix_shm::goal_has_posix_shm_tokens(send_target_ptr->get_goal())) {
+                        if (send_target_ptr == &target_data && prebound_shm_leases != nullptr) {
+                            attempt_shm_leases = *prebound_shm_leases;
+                        }
+                        (void)_pin_missing_goal_shm_tokens(send_target_ptr->get_goal(), attempt_shm_leases);
+                        if (entry && !attempt_shm_leases.empty() && !entry->completed.load(std::memory_order_acquire)) {
+                            std::lock_guard<std::mutex> lock(m_window_state->mutex);
+                            if (!entry->completed.load(std::memory_order_acquire)) {
+                                entry->shm_leases = attempt_shm_leases;
+                            }
+                        }
+                    }
+
+                    result = _send_data_to_downstream(
+                        *send_target_ptr, ds, send_timeout, wrapped_options, timeout_callback);
 #else
-                result = _send_data_to_downstream(target_data, ds, send_timeout, wrapped_options, timeout_callback);
+                    result = _send_data_to_downstream(
+                        target_data, ds, send_timeout, wrapped_options, timeout_callback);
 #endif
+                }
             } catch (...) {
                 if (entry) {
                     _complete_in_flight_entry(m_window_state, window, entry, nullptr, false);
@@ -2414,6 +2789,10 @@ class AsyncActionOutputPort : public IStartStopProtocol
         std::weak_ptr<inproc::InProcActionEndpoint<ActionType_t>> *out_inproc_endpoint = nullptr,
         std::vector<inproc::InProcFrameLease> *out_frame_leases = nullptr
 #endif
+#if RDX_ENABLE_INTER_PROCESS
+        ,
+        std::vector<shared_memory::PosixShmFrameLease> *out_shm_leases = nullptr
+#endif
     )
     {
         if (!window_cb || !window || !entry) {
@@ -2425,11 +2804,16 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
         typename GoalHandle_t::SharedPtr captured_goal_handle;
         rclcpp_action::GoalUUID captured_goal_id{};
+        ResultCallback_t local_user_callback;
+        std::shared_ptr<ResultPromise_t> local_result_promise;
 #if RDX_ENABLE_INTRA_PROCESS
         bool captured_is_inproc = false;
         std::weak_ptr<inproc::InProcGoalState<ActionType_t>> captured_inproc_goal_state;
         std::weak_ptr<inproc::InProcActionEndpoint<ActionType_t>> captured_inproc_endpoint;
         std::vector<inproc::InProcFrameLease> local_frame_leases;
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+        std::vector<shared_memory::PosixShmFrameLease> local_shm_leases;
 #endif
         {
             std::lock_guard<std::mutex> lock(window_cb->mutex);
@@ -2443,23 +2827,42 @@ class AsyncActionOutputPort : public IStartStopProtocol
                                    return !item || item->entry_id == entry_id;
                                }),
                 entries.end());
-            captured_goal_handle = entry->goal_handle;
+            captured_goal_handle = std::move(entry->goal_handle);
             captured_goal_id = entry->goal_id;
+            local_user_callback = std::move(entry->user_result_callback);
+            local_result_promise = std::move(entry->result_promise);
 #if RDX_ENABLE_INTRA_PROCESS
             captured_is_inproc = entry->is_inproc;
-            captured_inproc_goal_state = entry->inproc_goal_state;
-            captured_inproc_endpoint = entry->inproc_endpoint;
+            captured_inproc_goal_state = std::move(entry->inproc_goal_state);
+            captured_inproc_endpoint = std::move(entry->inproc_endpoint);
             local_frame_leases = std::move(entry->frame_leases);
 #endif
-            if (out_user_callback != nullptr) {
-                *out_user_callback = std::move(entry->user_result_callback);
-            } else {
-                entry->user_result_callback = nullptr;
+#if RDX_ENABLE_INTER_PROCESS
+            local_shm_leases = std::move(entry->shm_leases);
+#endif
+        }
+
+        if (wrapped_result != nullptr) {
+            if (wrapped_result->goal_id == rclcpp_action::GoalUUID{}) {
+                if (captured_goal_id != rclcpp_action::GoalUUID{}) {
+                    wrapped_result->goal_id = captured_goal_id;
+                } else if (captured_goal_handle != nullptr) {
+                    wrapped_result->goal_id = captured_goal_handle->get_goal_id();
+                }
+            }
+            if (local_result_promise != nullptr) {
+                try {
+                    local_result_promise->set_value(*wrapped_result);
+                } catch (const std::future_error &) {
+                }
             }
         }
 
+        if (out_user_callback != nullptr) {
+            *out_user_callback = std::move(local_user_callback);
+        }
         if (out_goal_handle != nullptr) {
-            *out_goal_handle = captured_goal_handle;
+            *out_goal_handle = std::move(captured_goal_handle);
         }
 #if RDX_ENABLE_INTRA_PROCESS
         if (out_is_inproc != nullptr) {
@@ -2475,25 +2878,57 @@ class AsyncActionOutputPort : public IStartStopProtocol
             *out_frame_leases = std::move(local_frame_leases);
         }
 #endif
-
-        if (wrapped_result != nullptr) {
-            if (wrapped_result->goal_id == rclcpp_action::GoalUUID{}) {
-                if (captured_goal_id != rclcpp_action::GoalUUID{}) {
-                    wrapped_result->goal_id = captured_goal_id;
-                } else if (captured_goal_handle != nullptr) {
-                    wrapped_result->goal_id = captured_goal_handle->get_goal_id();
-                }
-            }
-            if (entry->result_promise != nullptr) {
-                try {
-                    entry->result_promise->set_value(*wrapped_result);
-                } catch (const std::future_error &) {
-                }
-            }
+#if RDX_ENABLE_INTER_PROCESS
+        if (out_shm_leases != nullptr) {
+            *out_shm_leases = std::move(local_shm_leases);
         }
+#endif
 
         window_cb->cv.notify_all();
         return true;
+    }
+
+    //! Release all remaining in-flight entries across all downstream windows outside m_window_state->mutex
+    void _release_all_in_flight_entries()
+    {
+        if (!m_window_state) {
+            return;
+        }
+        std::vector<std::pair<std::shared_ptr<DownstreamWindowState>, std::shared_ptr<InFlightEntry>>> remaining;
+        {
+            std::lock_guard<std::mutex> lock(m_window_state->mutex);
+            for (const auto &window : m_window_state->windows) {
+                if (!window) {
+                    continue;
+                }
+                for (const auto &entry : window->active_entries) {
+                    if (entry) {
+                        remaining.emplace_back(window, entry);
+                    }
+                }
+            }
+        }
+        for (auto &[window, entry] : remaining) {
+            typename GoalHandle_t::SharedPtr goal_handle;
+#if RDX_ENABLE_INTRA_PROCESS
+            std::vector<inproc::InProcFrameLease> frame_leases;
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+            std::vector<shared_memory::PosixShmFrameLease> shm_leases;
+#endif
+            (void)_claim_and_release_in_flight_entry(
+                m_window_state, window, entry, nullptr, nullptr, &goal_handle
+#if RDX_ENABLE_INTRA_PROCESS
+                ,
+                nullptr, nullptr, nullptr, &frame_leases
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+                ,
+                &shm_leases
+#endif
+            );
+            // goal_handle, frame_leases, shm_leases, and moved-out user_result_callback drop here outside mutex.
+        }
     }
 
     //! Complete an in-flight entry and optionally invoke the chained user result_callback outside locks
@@ -2514,22 +2949,30 @@ class AsyncActionOutputPort : public IStartStopProtocol
         ResultCallback_t user_cb;
 #if RDX_ENABLE_INTRA_PROCESS
         std::vector<inproc::InProcFrameLease> leases_to_release;
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+        std::vector<shared_memory::PosixShmFrameLease> shm_leases_to_release;
+#endif
         const bool claimed = _claim_and_release_in_flight_entry(
             window_cb, window, entry, result_ptr,
             invoke_user_callback ? &user_cb : nullptr,
-            nullptr, nullptr, nullptr, nullptr, &leases_to_release);
-#else
-        const bool claimed = _claim_and_release_in_flight_entry(
-            window_cb, window, entry, result_ptr,
-            invoke_user_callback ? &user_cb : nullptr);
+            nullptr
+#if RDX_ENABLE_INTRA_PROCESS
+            ,
+            nullptr, nullptr, nullptr, &leases_to_release
 #endif
+#if RDX_ENABLE_INTER_PROCESS
+            ,
+            &shm_leases_to_release
+#endif
+        );
         if (!claimed) {
             return false;
         }
         if (invoke_user_callback && user_cb && result_ptr != nullptr) {
             user_cb(*result_ptr);
         }
-        // leases_to_release drops here after user_cb finishes.
+        // leases_to_release and shm_leases_to_release drop here after user_cb finishes.
         return true;
     }
 
@@ -2607,13 +3050,21 @@ class AsyncActionOutputPort : public IStartStopProtocol
             std::weak_ptr<inproc::InProcGoalState<ActionType_t>> inproc_goal_state;
             std::weak_ptr<inproc::InProcActionEndpoint<ActionType_t>> inproc_endpoint;
             std::vector<inproc::InProcFrameLease> leases_to_release;
-            const bool claimed = _claim_and_release_in_flight_entry(
-                m_window_state, c.window, c.entry, &aborted_result, &user_cb, &goal_handle,
-                &entry_is_inproc, &inproc_goal_state, &inproc_endpoint, &leases_to_release);
-#else
-            const bool claimed = _claim_and_release_in_flight_entry(
-                m_window_state, c.window, c.entry, &aborted_result, &user_cb, &goal_handle);
 #endif
+#if RDX_ENABLE_INTER_PROCESS
+            std::vector<shared_memory::PosixShmFrameLease> shm_leases_to_release;
+#endif
+            const bool claimed = _claim_and_release_in_flight_entry(
+                m_window_state, c.window, c.entry, &aborted_result, &user_cb, &goal_handle
+#if RDX_ENABLE_INTRA_PROCESS
+                ,
+                &entry_is_inproc, &inproc_goal_state, &inproc_endpoint, &leases_to_release
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+                ,
+                &shm_leases_to_release
+#endif
+            );
             if (!claimed) {
                 continue;
             }
@@ -2999,6 +3450,145 @@ class AsyncActionOutputPort : public IStartStopProtocol
     {
         return m_window_state->stopping.load(std::memory_order_acquire) || _is_shutting_down();
     }
+
+#if RDX_ENABLE_INTER_PROCESS
+    //! Determine whether an out-of-process Keep downstream should transmit frames via POSIX SHM
+    static bool _should_use_posix_shm_for_external(const Downstream_t &ds) noexcept
+    {
+        const auto policy = ds.get_downstream_spec().get_inter_process_payload_policy();
+        if (policy == InterProcessPayloadPolicy::RosSerialized) {
+            return false;
+        }
+        if (policy == InterProcessPayloadPolicy::SharedMemory) {
+            return true;
+        }
+        return shared_memory::PosixShmManager::instance().is_runtime_posix_shm_enabled();
+    }
+
+    //! Lazily pass the parent ROS node name once to PosixShmManager for descriptive slab names
+    void _hint_posix_shm_node_name() const
+    {
+        bool expected = false;
+        if (!m_posix_shm_name_hinted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+        if (m_parent_lifecycle_node != nullptr) {
+            shared_memory::PosixShmManager::instance().set_node_name(m_parent_lifecycle_node->get_name());
+        } else if (m_parent_node != nullptr) {
+            shared_memory::PosixShmManager::instance().set_node_name(m_parent_node->get_name());
+        }
+    }
+
+    //! Check whether leases already contains a handle covering token's (region_key, object_id)
+    static bool _has_pinned_shm_lease(
+        const std::vector<shared_memory::PosixShmFrameLease> &leases,
+        const redoxi_public_msgs::msg::SharedMemoryToken &token) noexcept
+    {
+        for (const auto &lease : leases) {
+            if (lease &&
+                lease->object_id() == token.object_id &&
+                lease->region_key() == token.region_key) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    //! Pin a single Frame's "posix_shm" token only if not already pinned in out_leases
+    static bool _pin_missing_frame_shm_token(
+        const redoxi_public_msgs::msg::Frame &frame,
+        std::vector<shared_memory::PosixShmFrameLease> &out_leases)
+    {
+        if (!posix_shm::is_posix_shm_token(frame.shm_token)) {
+            return true;
+        }
+        if (_has_pinned_shm_lease(out_leases, frame.shm_token)) {
+            return true;
+        }
+        return posix_shm::pin_frame_shm_token(frame, out_leases);
+    }
+
+    //! Pin all "posix_shm" tokens in a MultiDeviceFrame not already present in out_leases
+    static bool _pin_missing_frame_bundle_shm_tokens(
+        const redoxi_public_msgs::msg::MultiDeviceFrame &frame_bundle,
+        std::vector<shared_memory::PosixShmFrameLease> &out_leases)
+    {
+        bool ok = _pin_missing_frame_shm_token(frame_bundle.primary_frame, out_leases);
+        for (const auto &secondary : frame_bundle.secondary_frames) {
+            if (!_pin_missing_frame_shm_token(secondary, out_leases)) {
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    //! Pin any "posix_shm" tokens in goal not already covered by out_leases (avoids self-consumer mmap)
+    template <typename GoalT>
+    static bool _pin_missing_goal_shm_tokens(
+        const GoalT &goal,
+        std::vector<shared_memory::PosixShmFrameLease> &out_leases)
+    {
+        bool ok = true;
+        if constexpr (posix_shm::detail::HasConstFrameBundleMember<GoalT>) {
+            if (!_pin_missing_frame_bundle_shm_tokens(goal.frame_bundle, out_leases)) {
+                ok = false;
+            }
+        }
+        if constexpr (posix_shm::detail::HasConstDocumentFrameBundleMember<GoalT>) {
+            if (!_pin_missing_frame_bundle_shm_tokens(goal.document.frame_bundle, out_leases)) {
+                ok = false;
+            }
+        }
+        if constexpr (posix_shm::detail::HasConstFrameMember<GoalT>) {
+            if (!_pin_missing_frame_shm_token(goal.frame, out_leases)) {
+                ok = false;
+            }
+        }
+        (void)goal;
+        (void)out_leases;
+        return ok;
+    }
+
+    //! Check whether a MultiDeviceFrame carries any inline raw_image bytes
+    static bool _frame_bundle_has_inline_raw_image(
+        const redoxi_public_msgs::msg::MultiDeviceFrame &frame_bundle) noexcept
+    {
+        if (!frame_bundle.primary_frame.raw_image.data.empty()) {
+            return true;
+        }
+        for (const auto &secondary : frame_bundle.secondary_frames) {
+            if (!secondary.raw_image.data.empty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    //! Check at compile time whether an action goal carries any inline raw_image bytes
+    template <typename GoalT>
+    static bool _goal_has_inline_raw_image(const GoalT &goal) noexcept
+    {
+        if constexpr (posix_shm::detail::HasConstFrameBundleMember<GoalT>) {
+            if (_frame_bundle_has_inline_raw_image(goal.frame_bundle)) {
+                return true;
+            }
+        }
+        if constexpr (posix_shm::detail::HasConstDocumentFrameBundleMember<GoalT>) {
+            if (_frame_bundle_has_inline_raw_image(goal.document.frame_bundle)) {
+                return true;
+            }
+        }
+        if constexpr (posix_shm::detail::HasConstFrameMember<GoalT>) {
+            if (!goal.frame.raw_image.data.empty()) {
+                return true;
+            }
+        }
+        (void)goal;
+        return false;
+    }
+
+    mutable std::atomic<bool> m_posix_shm_name_hinted{false};
+#endif
 
     rclcpp::Logger m_node_logger;
 

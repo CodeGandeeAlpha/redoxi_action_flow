@@ -4,10 +4,15 @@
 #include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 #include <redoxi_common_cpp/image_proc/frame_payload_utils.hpp>
 #include <redoxi_common_cpp/inproc/InProcFrameStore.hpp>
+#include <redoxi_common_cpp/posix_shm/PosixShmLeaseScope.hpp>
+#include <redoxi_common_cpp/posix_shm/posix_shm_token_utils.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <redoxi_common_cpp/image_proc/utils.hpp>
 #include <redoxi_common_cpp/ros_utils/shm_utils.hpp>
+#include <redoxi_shared_memory/PosixShmManager.hpp>
 #include <redoxi_shared_memory/SharedMemoryFactory.hpp>
+#include <limits>
+#include <memory>
 #include <unordered_set>
 #include <sensor_msgs/image_encodings.hpp>
 
@@ -26,6 +31,192 @@ static const std::unordered_set<std::string> allowed_1ch_encodings = {
 
 namespace redoxi_works::image_utils
 {
+
+#if RDX_ENABLE_INTER_PROCESS
+namespace
+{
+
+/**
+ * @brief Custom cv::MatAllocator keeping a PosixShmFrameLease and PROT_READ mmap alive for the
+ *        full lifetime of any cv::Mat view, shallow copy, or ROI referencing the slot payload.
+ */
+class PosixShmMatAllocator
+    : public cv::MatAllocator,
+      public std::enable_shared_from_this<PosixShmMatAllocator>
+{
+  public:
+    PosixShmMatAllocator() = default;
+    ~PosixShmMatAllocator() override = default;
+
+    static const std::shared_ptr<PosixShmMatAllocator> &instance()
+    {
+        static std::shared_ptr<PosixShmMatAllocator> alloc =
+            std::make_shared<PosixShmMatAllocator>();
+        return alloc;
+    }
+
+    static cv::Mat wrap_lease(shared_memory::PosixShmFrameLease lease,
+                              int rows,
+                              int cols,
+                              int cv_type,
+                              std::size_t row_stride)
+    {
+        if (!lease || !lease->is_consumer_lease() || lease->payload() == nullptr ||
+            rows <= 0 || cols <= 0 || cv_type < 0) {
+            return cv::Mat();
+        }
+
+        const std::size_t elem_size = CV_ELEM_SIZE(cv_type);
+        if (elem_size == 0) {
+            return cv::Mat();
+        }
+        const std::size_t min_stride = static_cast<std::size_t>(cols) * elem_size;
+        const std::size_t stride = (row_stride >= min_stride) ? row_stride : min_stride;
+        if (stride == 0 ||
+            static_cast<uint64_t>(rows) > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(stride)) {
+            return cv::Mat();
+        }
+        const uint64_t total_bytes = static_cast<uint64_t>(rows) * static_cast<uint64_t>(stride);
+        if (total_bytes > lease->payload_size()) {
+            return cv::Mat();
+        }
+
+        auto alloc = instance();
+        PendingLease pending{std::move(lease), stride, total_bytes};
+        PendingLeaseGuard guard(&pending);
+
+        cv::Mat mat;
+        mat.allocator = alloc.get();
+        mat.create(rows, cols, cv_type);
+        // Reset mat.allocator so future reallocations on this Mat variable use OpenCV's std allocator,
+        // while mat.u->currAllocator stays pinned to this PosixShmMatAllocator until final release.
+        mat.allocator = nullptr;
+        return mat;
+    }
+
+    cv::UMatData *allocate(int dims,
+                           const int *sizes,
+                           int type,
+                           void *data0,
+                           size_t *step,
+                           cv::AccessFlag flags,
+                           cv::UMatUsageFlags usageFlags) const override
+    {
+        PendingLease *pending = g_pending_lease;
+        if (pending == nullptr || !pending->lease || data0 != nullptr || dims != 2 || sizes == nullptr) {
+            return cv::Mat::getStdAllocator()->allocate(dims, sizes, type, data0, step, flags, usageFlags);
+        }
+        g_pending_lease = nullptr;
+
+        if (step != nullptr) {
+            step[1] = CV_ELEM_SIZE(type);
+            step[0] = pending->row_stride;
+        }
+
+        auto meta = std::make_unique<AllocationMeta>();
+        meta->lease = std::move(pending->lease);
+        meta->allocator_keep_alive = shared_from_this();
+
+        auto *u = new cv::UMatData(this);
+        u->data = u->origdata = const_cast<uchar *>(meta->lease->payload());
+        u->size = static_cast<std::size_t>(pending->total_bytes);
+        u->userdata = meta.release();
+        return u;
+    }
+
+    bool allocate(cv::UMatData *u,
+                  cv::AccessFlag /*accessFlags*/,
+                  cv::UMatUsageFlags /*usageFlags*/) const override
+    {
+        return u != nullptr;
+    }
+
+    void deallocate(cv::UMatData *u) const override
+    {
+        if (u == nullptr) {
+            return;
+        }
+        CV_Assert(u->urefcount == 0);
+        CV_Assert(u->refcount == 0);
+
+        auto *meta = static_cast<AllocationMeta *>(u->userdata);
+        u->userdata = nullptr;
+        u->data = nullptr;
+        u->origdata = nullptr;
+        delete u;
+
+        if (meta == nullptr) {
+            return;
+        }
+
+        // Move ownership to stack locals before deleting meta so shutdown destruction never touches `this`.
+        shared_memory::PosixShmFrameLease lease = std::move(meta->lease);
+        std::shared_ptr<const PosixShmMatAllocator> keep_alive = std::move(meta->allocator_keep_alive);
+        delete meta;
+
+        lease.reset();
+        keep_alive.reset();
+    }
+
+  private:
+    struct PendingLease {
+        shared_memory::PosixShmFrameLease lease;
+        std::size_t row_stride{0};
+        uint64_t total_bytes{0};
+    };
+
+    struct PendingLeaseGuard {
+        PendingLease *previous{nullptr};
+        explicit PendingLeaseGuard(PendingLease *current) noexcept
+            : previous(g_pending_lease)
+        {
+            g_pending_lease = current;
+        }
+        ~PendingLeaseGuard() noexcept
+        {
+            g_pending_lease = previous;
+        }
+    };
+
+    struct AllocationMeta {
+        shared_memory::PosixShmFrameLease lease;
+        std::shared_ptr<const PosixShmMatAllocator> allocator_keep_alive;
+    };
+
+    static inline thread_local PendingLease *g_pending_lease = nullptr;
+};
+
+int infer_cv_type_from_encoding(const std::string &encoding, int channels_hint) noexcept
+{
+    if (encoding == sensor_msgs::image_encodings::BGR8 ||
+        encoding == sensor_msgs::image_encodings::RGB8) {
+        return CV_8UC3;
+    }
+    if (encoding == sensor_msgs::image_encodings::BGRA8 ||
+        encoding == sensor_msgs::image_encodings::RGBA8) {
+        return CV_8UC4;
+    }
+    if (encoding == sensor_msgs::image_encodings::MONO8) {
+        return CV_8UC1;
+    }
+    if (encoding == sensor_msgs::image_encodings::BGR16 ||
+        encoding == sensor_msgs::image_encodings::RGB16) {
+        return CV_16UC3;
+    }
+    if (encoding == sensor_msgs::image_encodings::MONO16) {
+        return CV_16UC1;
+    }
+    if (encoding == sensor_msgs::image_encodings::YUV422) {
+        return CV_8UC2;
+    }
+    if (channels_hint >= 1 && channels_hint <= 4) {
+        return CV_MAKETYPE(CV_8U, channels_hint);
+    }
+    return -1;
+}
+
+} // namespace
+#endif // RDX_ENABLE_INTER_PROCESS
 
 //! Construct from metadata only, assuming the frame is all black
 FrameMediator::FrameMediator(const Metadata_t &frame_metadata)
@@ -85,6 +276,17 @@ bool FrameMediator::has_image_data() const noexcept
         if (inproc::is_inproc_token(shm_token)) {
 #if RDX_ENABLE_INTRA_PROCESS
             return inproc::InProcFrameStore::instance().contains(shm_token);
+#else
+            return false;
+#endif
+        }
+        if (posix_shm::is_posix_shm_token(shm_token)) {
+#if RDX_ENABLE_INTER_PROCESS
+            if (!posix_shm::is_valid_posix_shm_token(shm_token)) {
+                return false;
+            }
+            return shared_memory::PosixShmManager::instance().is_live(
+                shm_token.region_key, shm_token.object_id);
 #else
             return false;
 #endif
@@ -187,6 +389,75 @@ int FrameMediator::to_cv_image_shared(cv::Mat &output) const
 #else
         RDX_WARN_DEV(nullptr, __func__,
                      "cannot resolve inproc frame token when RDX_ENABLE_INTRA_PROCESS=0, region_key={}, object_id={}",
+                     shm_token.region_key, shm_token.object_id);
+        return return_error();
+#endif
+    } else if (posix_shm::is_posix_shm_token(shm_token)) {
+#if RDX_ENABLE_INTER_PROCESS
+        if (!posix_shm::is_valid_posix_shm_token(shm_token)) {
+            RDX_WARN_DEV(nullptr, __func__,
+                         "invalid posix_shm frame token, region_key={}, object_id={}",
+                         shm_token.region_key, shm_token.object_id);
+            return return_error();
+        }
+
+        shared_memory::PosixShmFrameLease lease;
+        const int32_t rc = shared_memory::PosixShmManager::instance().acquire_lease(
+            shm_token.region_key, shm_token.object_id, &lease);
+        if (rc != RDX_SHM_OK || !lease || lease->payload() == nullptr) {
+            RDX_WARN_DEV(nullptr, __func__,
+                         "failed to acquire posix_shm frame token, region_key={}, object_id={}, status={} ({})",
+                         shm_token.region_key, shm_token.object_id, rc, rdx_shm_status_str(rc));
+            return return_error();
+        }
+
+        const auto &slot_meta = lease->meta();
+        int rows = slot_meta.rows;
+        int cols = slot_meta.cols;
+        int channels = slot_meta.channels;
+        if ((rows <= 0 || cols <= 0) && shm_token.tensor_metadata.shape.size() >= 2) {
+            rows = static_cast<int>(shm_token.tensor_metadata.shape[0]);
+            cols = static_cast<int>(shm_token.tensor_metadata.shape[1]);
+        }
+        if (channels <= 0 && shm_token.tensor_metadata.shape.size() >= 3) {
+            channels = static_cast<int>(shm_token.tensor_metadata.shape[2]);
+        } else if (channels <= 0 && shm_token.tensor_metadata.shape.size() == 2) {
+            channels = 1;
+        }
+        if (rows <= 0 || cols <= 0) {
+            rows = static_cast<int>(m_frame_metadata.height);
+            cols = static_cast<int>(m_frame_metadata.width);
+        }
+
+        int cv_type = slot_meta.cv_type;
+        if (cv_type < 0) {
+            int depth = shared_memory::PosixShmManager::dtype_string_to_cv_depth(slot_meta.dtype);
+            if (depth < 0) {
+                depth = shared_memory::PosixShmManager::dtype_string_to_cv_depth(shm_token.tensor_metadata.dtype);
+            }
+            if (depth >= 0 && channels >= 1 && channels <= 4) {
+                cv_type = CV_MAKETYPE(depth, channels);
+            } else {
+                const std::string enc = (slot_meta.encoding[0] != '\0')
+                                            ? std::string(slot_meta.encoding)
+                                            : m_frame_metadata.encoding;
+                cv_type = infer_cv_type_from_encoding(enc, channels);
+            }
+        }
+
+        const std::size_t row_stride = static_cast<std::size_t>(slot_meta.row_stride);
+        cv::Mat wrapped = PosixShmMatAllocator::wrap_lease(std::move(lease), rows, cols, cv_type, row_stride);
+        if (wrapped.empty()) {
+            RDX_WARN_DEV(nullptr, __func__,
+                         "failed to wrap posix_shm frame payload as cv::Mat, region_key={}, object_id={}, rows={}, cols={}, cv_type={}",
+                         shm_token.region_key, shm_token.object_id, rows, cols, cv_type);
+            return return_error();
+        }
+        output = std::move(wrapped);
+        return 0;
+#else
+        RDX_WARN_DEV(nullptr, __func__,
+                     "cannot resolve posix_shm frame token when RDX_ENABLE_INTER_PROCESS=0, region_key={}, object_id={}",
                      shm_token.region_key, shm_token.object_id);
         return return_error();
 #endif
@@ -351,6 +622,7 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
     enum class ResolvedStorage {
         RosSerialized,
         SharedMemory,
+        PosixShm,
         InProc,
     };
 
@@ -368,6 +640,13 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
                 break;
             }
 #endif
+#if RDX_ENABLE_INTER_PROCESS
+            if (posix_shm::PosixShmLeaseScope::is_active() ||
+                _storage_options.posix_shm_lease_collector != nullptr) {
+                resolved_storage = ResolvedStorage::PosixShm;
+                break;
+            }
+#endif
             // do we have an external shm client?
             shm_client = shared_memory::SharedMemoryFactory::get_instance().get_default_client().lock();
             resolved_storage = (shm_client != nullptr) ? ResolvedStorage::SharedMemory
@@ -377,6 +656,13 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
             resolved_storage = ResolvedStorage::RosSerialized;
             break;
         case MsgStorageOptions_t::StorageType::SharedMemory:
+#if RDX_ENABLE_INTER_PROCESS
+            if (posix_shm::PosixShmLeaseScope::is_active() ||
+                _storage_options.posix_shm_lease_collector != nullptr) {
+                resolved_storage = ResolvedStorage::PosixShm;
+                break;
+            }
+#endif
             shm_client = shared_memory::SharedMemoryFactory::get_instance().get_default_client().lock();
             resolved_storage = ResolvedStorage::SharedMemory;
             break;
@@ -479,6 +765,104 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
         frame_msg.raw_image = sensor_msgs::msg::Image{};
         frame_msg.encoded_image = sensor_msgs::msg::CompressedImage{};
         frame_msg.shm_token = std::move(token);
+        frame_msg.metadata = m_frame_metadata;
+        make_metadata_compatible(&frame_msg.metadata, output_image);
+        frame_msg.metadata.encoding = target_encoding;
+        return 0;
+    }
+#endif
+
+#if RDX_ENABLE_INTER_PROCESS
+    if (resolved_storage == ResolvedStorage::PosixShm) {
+        auto record_lease = [&](shared_memory::PosixShmFrameLease lease) {
+            if (!lease) {
+                return;
+            }
+            if (_storage_options.posix_shm_lease_collector != nullptr) {
+                bool exists = false;
+                for (const auto &existing : *_storage_options.posix_shm_lease_collector) {
+                    if (existing &&
+                        existing->object_id() == lease->object_id() &&
+                        existing->region_key() == lease->region_key()) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    _storage_options.posix_shm_lease_collector->push_back(lease);
+                }
+            }
+            if (posix_shm::PosixShmLeaseScope::is_active()) {
+                posix_shm::PosixShmLeaseScope::record(std::move(lease));
+            }
+        };
+
+        const bool has_lease_sink =
+            posix_shm::PosixShmLeaseScope::is_active() ||
+            (_storage_options.posix_shm_lease_collector != nullptr);
+        if (!has_lease_sink) {
+            RDX_WARN_DEV(nullptr, __func__, "{}",
+                         "PosixShm storage requires an active PosixShmLeaseScope or posix_shm_lease_collector");
+            return -1;
+        }
+
+        // Fast path: preserve live "posix_shm" token zero-copy when encoding matches
+        if (m_frame_msg != nullptr && source_encoding == target_encoding &&
+            posix_shm::is_valid_posix_shm_token(m_frame_msg->shm_token)) {
+            shared_memory::PosixShmFrameLease existing_lease;
+            if (shared_memory::PosixShmManager::instance().acquire_lease(
+                    m_frame_msg->shm_token.region_key,
+                    m_frame_msg->shm_token.object_id,
+                    &existing_lease) == RDX_SHM_OK &&
+                existing_lease) {
+                record_lease(std::move(existing_lease));
+                copy_envelope_if_needed();
+                if (&frame_msg != m_frame_msg) {
+                    frame_msg.metadata = m_frame_msg->metadata;
+                    frame_msg.shm_token = m_frame_msg->shm_token;
+                }
+                frame_msg.raw_image = sensor_msgs::msg::Image{};
+                frame_msg.encoded_image = sensor_msgs::msg::CompressedImage{};
+                return 0;
+            }
+        }
+
+        cv::Mat output_image;
+        bool got_cvmat = false;
+        if (source_encoding == target_encoding) {
+            got_cvmat = to_cv_image_shared(output_image) == 0;
+        } else {
+            got_cvmat = to_cv_image_copy(output_image, encoding) == 0;
+        }
+
+        if (!got_cvmat) {
+            return -1;
+        }
+        if (output_image.empty()) {
+            if (m_frame_msg != nullptr) {
+                copy_frame_without_payload(*m_frame_msg, frame_msg);
+            } else {
+                frame_msg.metadata = m_frame_metadata;
+                detach_frame_payload(frame_msg);
+            }
+            return 0;
+        }
+
+        shared_memory::PosixShmTokenData token_data;
+        shared_memory::PosixShmFrameLease lease;
+        const int32_t rc = shared_memory::PosixShmManager::instance().put_mat(
+            output_image, target_encoding, &token_data, &lease);
+        if (rc != RDX_SHM_OK || !lease) {
+            RDX_WARN_DEV(nullptr, __func__, "PosixShmManager::put_mat failed with status={} ({})",
+                         rc, rdx_shm_status_str(rc));
+            return (rc != RDX_SHM_OK) ? rc : -1;
+        }
+        record_lease(std::move(lease));
+
+        copy_envelope_if_needed();
+        frame_msg.raw_image = sensor_msgs::msg::Image{};
+        frame_msg.encoded_image = sensor_msgs::msg::CompressedImage{};
+        posix_shm::populate_ros_shm_token(token_data, frame_msg.shm_token);
         frame_msg.metadata = m_frame_metadata;
         make_metadata_compatible(&frame_msg.metadata, output_image);
         frame_msg.metadata.encoding = target_encoding;

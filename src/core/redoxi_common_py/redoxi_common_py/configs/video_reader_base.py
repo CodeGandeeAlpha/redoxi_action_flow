@@ -13,6 +13,7 @@ from redoxi_common_py.common_types import (
     DropStrategy,
     FramePayloadPolicy,
     ImageSize,
+    InterProcessPayloadPolicy,
     JsonConvertible,
     RedoxiTimeUnit,
 )
@@ -170,6 +171,7 @@ _REEXPORTS = (
     FramePayloadPolicy,
     ImageSize,
     InputPortConfig,
+    InterProcessPayloadPolicy,
     JsonConvertible,
     ModelConfig,
     OutputPortConfig,

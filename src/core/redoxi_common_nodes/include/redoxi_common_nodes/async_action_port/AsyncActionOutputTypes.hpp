@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <chrono>
+#include <string>
 #include <sensor_msgs/msg/image.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
@@ -11,15 +13,71 @@
 #include <nlohmann/json.hpp>
 
 #include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
+#include <redoxi_basic_cpp/interops/json_struct_conversion.hpp>
 #include <redoxi_basic_cpp/logging/utils.hpp>
 #include <redoxi_common_nodes/async_action_port/output_port_concepts.hpp>
 #include <redoxi_public_msgs/action/process_frame.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 // #include <redoxi_common_cpp/ros_utils/StampedImagePub.hpp>
 
+namespace JS
+{
+
+/**
+ * @brief String mapper for InterProcessPayloadPolicy enum JSON serialization.
+ */
+struct InterProcessPayloadPolicyMapper {
+    using EnumType_t = redoxi_works::InterProcessPayloadPolicy;
+    using Mapper_t = InterProcessPayloadPolicyMapper;
+
+    static inline void validate()
+    {
+        static_assert(EnumStringMapperConcept<InterProcessPayloadPolicyMapper>,
+                      "InterProcessPayloadPolicyMapper must satisfy EnumStringMapperConcept");
+    }
+
+    static inline const std::map<std::string, EnumType_t> str_to_enum = {
+        {"auto", EnumType_t::Auto},
+        {"shared_memory", EnumType_t::SharedMemory},
+        {"ros_serialized", EnumType_t::RosSerialized},
+    };
+
+    static inline const std::map<EnumType_t, std::string> enum_to_str = {
+        {EnumType_t::Auto, "auto"},
+        {EnumType_t::SharedMemory, "shared_memory"},
+        {EnumType_t::RosSerialized, "ros_serialized"},
+    };
+
+    static inline const std::map<std::string, EnumType_t> &get_str_to_enum()
+    {
+        return str_to_enum;
+    }
+
+    static inline const std::map<EnumType_t, std::string> &get_enum_to_str()
+    {
+        return enum_to_str;
+    }
+};
+
+template <>
+struct TypeHandler<redoxi_works::InterProcessPayloadPolicy> : public TypeHandlerWithMapper<InterProcessPayloadPolicyMapper> {
+};
+
+} // namespace JS
+
 // default types for the async action output port
 namespace redoxi_works
 {
+
+/**
+ * @brief Convert an InterProcessPayloadPolicy enum value to its canonical lowercase string name.
+ * @param policy Inter-process payload policy value.
+ * @return Reference to the canonical string representation ("auto", "shared_memory", or "ros_serialized").
+ */
+inline const std::string &inter_process_payload_policy_to_string(InterProcessPayloadPolicy policy)
+{
+    return JS::InterProcessPayloadPolicyMapper::get_enum_to_str().at(policy);
+}
 
 namespace output_port_types
 {
@@ -862,6 +920,24 @@ class DefaultDownstreamSpec
     }
 
     /**
+     * @brief Get the inter-process payload policy for this downstream edge.
+     * @return Configured InterProcessPayloadPolicy (defaults to InterProcessPayloadPolicy::Auto).
+     */
+    virtual InterProcessPayloadPolicy get_inter_process_payload_policy() const
+    {
+        return this->inter_process_payload_policy;
+    }
+
+    /**
+     * @brief Set the inter-process payload policy for this downstream edge.
+     * @param policy Inter-process payload policy governing POSIX SHM vs. inline DDS serialization.
+     */
+    virtual void set_inter_process_payload_policy(InterProcessPayloadPolicy policy)
+    {
+        this->inter_process_payload_policy = policy;
+    }
+
+    /**
      * @brief Get the sliding-window maximum number of concurrent in-flight goals for this downstream.
      * @return Maximum in-flight goal count (positive integer, defaults to 4).
      */
@@ -1029,6 +1105,9 @@ class DefaultDownstreamSpec
     //! Policy governing whether outgoing frame pixel payloads are kept or detached
     FramePayloadPolicy frame_payload_policy{FramePayloadPolicy::Keep};
 
+    //! Policy governing how outgoing frame payloads are transported to out-of-process downstreams
+    InterProcessPayloadPolicy inter_process_payload_policy{InterProcessPayloadPolicy::Auto};
+
     //! Maximum number of concurrent in-flight goals permitted on this downstream channel
     int64_t max_in_flight{DefaultMaxInFlight};
 
@@ -1053,6 +1132,7 @@ class DefaultDownstreamSpec
               JS_MEMBER(action_name),
               JS_MEMBER(delivery_policy),
               JS_MEMBER(frame_payload_policy),
+              JS_MEMBER(inter_process_payload_policy),
               JS_MEMBER(max_in_flight),
               JS_MEMBER(in_flight_watchdog_timeout),
               JS_MEMBER(create_debug_pub),

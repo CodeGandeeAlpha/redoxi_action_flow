@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 #include <redoxi_common_cpp/inproc/InProcFrameStore.hpp>
@@ -284,6 +285,33 @@ class PortServerGoalHandle
      * @brief Construct an empty (unbound) goal handle.
      */
     PortServerGoalHandle() = default;
+    PortServerGoalHandle(const PortServerGoalHandle &) = default;
+    PortServerGoalHandle &operator=(const PortServerGoalHandle &) = default;
+    PortServerGoalHandle(PortServerGoalHandle &&) noexcept = default;
+    PortServerGoalHandle &operator=(PortServerGoalHandle &&) noexcept = default;
+
+    /**
+     * @brief Destructor guarding against ROS 2 Humble ServerGoalHandle termination during shutdown.
+     * @details When the last reference to an active DDS ServerGoalHandle drops after SIGINT
+     *          flips rclcpp::ok() to false, rclcpp_action::ServerGoalHandle::~ServerGoalHandle()
+     *          can throw RCLError("feedback publisher is invalid") from a noexcept destructor
+     *          and call std::terminate(). Explicitly aborting inside a try/catch transitions the
+     *          underlying handle out of EXECUTING before ~ServerGoalHandle() runs.
+     */
+    ~PortServerGoalHandle() noexcept
+    {
+#if RDX_ENABLE_INTER_PROCESS
+        if (m_ros_handle && m_ros_handle.use_count() == 1 && !rclcpp::ok()) {
+            try {
+                if (m_ros_handle->is_active()) {
+                    m_ros_handle->abort(std::make_shared<Result_t>());
+                }
+            } catch (...) {
+                // Suppress shutdown-race RCLError so ~ServerGoalHandle() does not std::terminate().
+            }
+        }
+#endif
+    }
 
 #if RDX_ENABLE_INTER_PROCESS
     /**

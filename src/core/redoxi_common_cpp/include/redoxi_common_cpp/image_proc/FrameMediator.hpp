@@ -80,9 +80,11 @@ class FrameMediator
      * @brief Check whether this mediator currently holds accessible pixel data.
      * @details Returns true when backed by a non-empty cv::Mat or by a Frame message with
      *          non-empty raw_image data, a live same-PID "inproc" handle (when
-     *          RDX_ENABLE_INTRA_PROCESS == 1), or a valid external shared-memory token.
+     *          RDX_ENABLE_INTRA_PROCESS == 1), a live "posix_shm" slot (when
+     *          RDX_ENABLE_INTER_PROCESS == 1), or a valid external shared-memory token.
      *          Returns false for metadata-only frames, foreign-PID or expired "inproc"
-     *          tokens, or any "inproc" token when RDX_ENABLE_INTRA_PROCESS == 0.
+     *          tokens, expired/missing "posix_shm" tokens, or tokens whose transport is
+     *          disabled at compile time.
      * @return True if accessible pixel data is present, false otherwise.
      */
     bool has_image_data() const noexcept;
@@ -116,11 +118,14 @@ class FrameMediator
     /**
      * @brief Get a zero-copy shared cv::Mat view of the frame.
      * @details Resolves inline raw_image, live same-PID "inproc" tokens (via InProcFrameStore
-     *          when RDX_ENABLE_INTRA_PROCESS == 1), or external SHM tokens. Returns -1 and an
-     *          empty cv::Mat for foreign-PID, expired, or unsupported (INTRA=0) "inproc" tokens.
+     *          when RDX_ENABLE_INTRA_PROCESS == 1), live "posix_shm" tokens (into a lifetime-safe
+     *          PROT_READ cv::Mat backed by PosixShmMatAllocator when RDX_ENABLE_INTER_PROCESS == 1),
+     *          or external SHM tokens. Returns -1 and an empty cv::Mat for foreign-PID, expired,
+     *          missing, or compile-time-disabled tokens.
      * @param output Output cv::Mat image view.
      * @return 0 on success (including empty output for metadata-only frames), non-zero on error.
-     * @note Assumes the frame message is valid and the memory is not freed
+     * @note For "posix_shm" tokens, the returned cv::Mat and any shallow copies keep the
+     *       underlying SHM slot lease and PROT_READ mmap alive until the last cv::Mat releases.
      */
     int to_cv_image_shared(cv::Mat &output) const;
 
@@ -134,12 +139,14 @@ class FrameMediator
 
     /**
      * @brief Convert to frame message with optional encoding conversion and storage policy.
-     * @details Under StorageType::InProc (or StorageType::Auto while an InProcLeaseScope or
-     *          inproc_lease_collector is active and RDX_ENABLE_INTRA_PROCESS == 1), emits an
-     *          "inproc" shm_token with empty raw_image and pins/records the lease (preserving
-     *          live same-PID "inproc" tokens with zero pixel copy when encodings match).
-     *          Under StorageType::RosSerialized, materializes inline raw_image bytes and
-     *          clears shm_token and encoded_image (safe when frame_msg aliases the input frame).
+     * @details StorageType::Auto precedence: InProc (active InProcLeaseScope / inproc_lease_collector)
+     *          -> PosixShm (active PosixShmLeaseScope / posix_shm_lease_collector)
+     *          -> external SharedMemoryFactory default client -> RosSerialized.
+     *          Under InProc or PosixShm, preserves live matching-encoding tokens zero-copy and
+     *          records acquired/created leases into the active scope or collector.
+     *          Under StorageType::RosSerialized, materializes inline raw_image bytes from any
+     *          backing source ("inproc", "posix_shm", external SHM, or raw_image) and clears
+     *          shm_token and encoded_image (safe when frame_msg aliases the input frame).
      *          For metadata-only frames (!has_image_data()), preserves metadata (and x_* /
      *          any_data when constructed from a Frame message) and clears pixel buffers and
      *          shm_token without zeroing width, height, or encoding.

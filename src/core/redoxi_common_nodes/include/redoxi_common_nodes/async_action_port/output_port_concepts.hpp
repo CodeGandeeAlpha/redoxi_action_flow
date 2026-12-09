@@ -8,6 +8,15 @@
 namespace redoxi_works
 {
 
+/**
+ * @brief Policy governing how outgoing frame payloads are transported to out-of-process downstreams.
+ */
+enum class InterProcessPayloadPolicy {
+    Auto = 0,          //!< Use local POSIX shared memory when enabled at runtime, otherwise inline ROS serialization (default).
+    SharedMemory = 1,  //!< Explicitly request local POSIX shared memory zero-copy transport for out-of-process downstreams.
+    RosSerialized = 2, //!< Always materialize inline raw_image bytes over ROS 2 DDS (for remote hosts, rosbag, or debugging).
+};
+
 namespace output_port_types
 {
 
@@ -366,6 +375,14 @@ concept DownstreamSpecConcept = requires(T t)
         } -> std::same_as<FramePayloadPolicy>;
     {
         std::declval<T &>().set_frame_payload_policy(std::declval<FramePayloadPolicy>())
+        } -> std::same_as<void>;
+
+    //! Must have methods to get and set inter-process payload policy
+    {
+        std::declval<const T &>().get_inter_process_payload_policy()
+        } -> std::same_as<InterProcessPayloadPolicy>;
+    {
+        std::declval<T &>().set_inter_process_payload_policy(std::declval<InterProcessPayloadPolicy>())
         } -> std::same_as<void>;
 
     //! Must have methods to get and set sliding-window max_in_flight

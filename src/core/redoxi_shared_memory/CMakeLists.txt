@@ -19,7 +19,22 @@ find_package(redoxi_basic_cpp REQUIRED)
 # further dependencies manually.
 # find_package(<dependency> REQUIRED)
 
-add_library(redoxi_shared_memory src/redoxi_shared_memory.cpp src/SharedMemoryFactory.cpp src/ExpirationCache.cpp)
+# Pure C11 zero-dependency POSIX shared-memory ABI library (rt + pthread only)
+add_library(redoxi_shm_c SHARED src/redoxi_shm_c.c)
+add_library(redoxi_shared_memory::redoxi_shm_c ALIAS redoxi_shm_c)
+target_compile_features(redoxi_shm_c PRIVATE c_std_11)
+target_include_directories(redoxi_shm_c PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_compile_definitions(redoxi_shm_c PRIVATE "REDOXI_SHM_C_BUILDING_LIBRARY")
+target_link_libraries(redoxi_shm_c PRIVATE rt pthread)
+
+add_library(redoxi_shared_memory
+  src/redoxi_shared_memory.cpp
+  src/SharedMemoryFactory.cpp
+  src/ExpirationCache.cpp
+  src/PosixShmManager.cpp
+  src/PosixShmClient.cpp)
 add_library(redoxi_shared_memory::redoxi_shared_memory ALIAS redoxi_shared_memory)
 target_compile_features(redoxi_shared_memory PUBLIC c_std_99 cxx_std_17)  # Require C99 and C++17
 target_include_directories(redoxi_shared_memory PUBLIC
@@ -27,7 +42,7 @@ target_include_directories(redoxi_shared_memory PUBLIC
   $<INSTALL_INTERFACE:include>)
 
 target_include_directories(redoxi_shared_memory PUBLIC ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(redoxi_shared_memory PUBLIC ${OpenCV_LIBS} json_struct::json_struct)
+target_link_libraries(redoxi_shared_memory PUBLIC redoxi_shm_c ${OpenCV_LIBS} json_struct::json_struct)
 
 # Causes the visibility macros to use dllexport rather than dllimport,
 # which is appropriate when building the dll but not consuming it.
@@ -40,7 +55,7 @@ install(
   DESTINATION include
 )
 install(
-  TARGETS redoxi_shared_memory
+  TARGETS redoxi_shm_c redoxi_shared_memory
   EXPORT export_${PROJECT_NAME}
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
@@ -64,6 +79,7 @@ ament_export_include_directories(
 )
 ament_export_libraries(
   redoxi_shared_memory
+  redoxi_shm_c
 )
 ament_export_targets(
   export_${PROJECT_NAME}

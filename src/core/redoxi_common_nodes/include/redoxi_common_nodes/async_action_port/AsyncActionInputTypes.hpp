@@ -1,5 +1,6 @@
 #pragma once
 
+#include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 #include <redoxi_common_cpp/redoxi_concepts.hpp>
 #include <redoxi_common_nodes/async_action_port/PortServerGoalHandle.hpp>
 #include <redoxi_common_nodes/async_action_port/input_port_concepts.hpp>
@@ -8,6 +9,10 @@
 #include <json_struct/json_struct.h>
 #include <any>
 #include <utility>
+#include <vector>
+#if RDX_ENABLE_INTER_PROCESS
+#include <redoxi_shared_memory/PosixShmManager.hpp>
+#endif
 namespace redoxi_works
 {
 
@@ -111,6 +116,34 @@ struct DefaultReceiveSourceData {
         m_goal_handle_future = m_goal_handle_promise->get_future();
     }
 
+#if RDX_ENABLE_INTER_PROCESS
+    /**
+     * @brief Get the adopted POSIX shared-memory frame leases pinned by this received goal.
+     * @return Const reference to the vector of pinned PosixShmFrameLease handles.
+     */
+    virtual const std::vector<shared_memory::PosixShmFrameLease> &get_shm_leases() const
+    {
+        return m_shm_leases;
+    }
+
+    /**
+     * @brief Set the adopted POSIX shared-memory frame leases retained by this received goal.
+     * @param leases Vector of PosixShmFrameLease handles kept alive until this source data drops.
+     */
+    virtual void set_shm_leases(std::vector<shared_memory::PosixShmFrameLease> leases)
+    {
+        m_shm_leases = std::move(leases);
+    }
+
+    /**
+     * @brief Release all adopted POSIX shared-memory frame leases held by this received goal.
+     */
+    virtual void clear_shm_leases() noexcept
+    {
+        m_shm_leases.clear();
+    }
+#endif
+
     // any other things that the user wants to store
     std::any auxiliary_data;
 
@@ -120,6 +153,9 @@ struct DefaultReceiveSourceData {
     std::shared_ptr<GoalHandle_t> m_ready_goal_handle;
     std::shared_ptr<GoalHandlePromise_t> m_goal_handle_promise;
     std::shared_future<std::shared_ptr<GoalHandle_t>> m_goal_handle_future;
+#if RDX_ENABLE_INTER_PROCESS
+    std::vector<shared_memory::PosixShmFrameLease> m_shm_leases;
+#endif
 };
 static_assert(ReceiveSourceDataConcept<DefaultReceiveSourceData<_SampleAction>>,
               "DefaultReceiveSourceData does not satisfy ReceiveSourceDataConcept");

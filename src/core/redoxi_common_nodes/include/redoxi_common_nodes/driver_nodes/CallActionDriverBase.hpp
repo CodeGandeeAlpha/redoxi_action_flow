@@ -19,6 +19,11 @@
 #include <redoxi_common_cpp/image_proc/frame_payload_utils.hpp>
 #include <redoxi_common_cpp/inproc/InProcFrameStore.hpp>
 #include <redoxi_common_cpp/inproc/inproc_token_utils.hpp>
+#if RDX_ENABLE_INTER_PROCESS
+#include <redoxi_shared_memory/PosixShmManager.hpp>
+#include <redoxi_common_cpp/posix_shm/PosixShmLeaseScope.hpp>
+#include <redoxi_common_cpp/posix_shm/posix_shm_token_utils.hpp>
+#endif
 #include <redoxi_common_nodes/visibility_control.h>
 #include <redoxi_common_nodes/base_nodes/OpenCloseNode.hpp>
 #include <redoxi_common_nodes/driver_nodes/OrderedCompletionBuffer.hpp>
@@ -195,6 +200,9 @@ class CallActionDriverBase : public OpenCloseNode
 #if RDX_ENABLE_INTRA_PROCESS
         std::vector<inproc::InProcFrameLease> frame_leases;
 #endif
+#if RDX_ENABLE_INTER_PROCESS
+        std::vector<shared_memory::PosixShmFrameLease> shm_leases;
+#endif
 #ifdef RDX_ENABLE_PERF_PROFILE
         int64_t roundtrip_start_ns{0};
         int64_t sent_ack_ns{0};
@@ -216,6 +224,9 @@ class CallActionDriverBase : public OpenCloseNode
         typename CalleeTypes::Downstream_t downstream;
 #if RDX_ENABLE_INTRA_PROCESS
         std::vector<inproc::InProcFrameLease> frame_leases;
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+        std::vector<shared_memory::PosixShmFrameLease> shm_leases;
 #endif
 #ifdef RDX_ENABLE_PERF_PROFILE
         int64_t roundtrip_start_ns{0};
@@ -423,6 +434,11 @@ class CallActionDriverBase : public OpenCloseNode
             // original_frame_bundle in cropped Keep mode; empty when Detach stripped the clone).
             inproc::pin_request_inproc_tokens(slot->callee_request, slot->frame_leases);
 #endif
+#if RDX_ENABLE_INTER_PROCESS
+            // Pin any "posix_shm" tokens retained on the cloned callee request (including auxiliary_data
+            // original_frame_bundle in cropped Keep mode; empty when Detach stripped the clone).
+            (void)posix_shm::pin_request_shm_tokens(slot->callee_request, slot->shm_leases);
+#endif
 #ifdef RDX_ENABLE_PERF_PROFILE
             slot->roundtrip_start_ns = _rdx_req_start_ns;
             slot->msg_uuid = ::redoxi_works::perf::to_uuid_array(out_callee_request->get_source_data().get_uuid());
@@ -460,6 +476,9 @@ class CallActionDriverBase : public OpenCloseNode
 #if RDX_ENABLE_INTRA_PROCESS
                             completion.frame_leases = std::move(slot->frame_leases);
 #endif
+#if RDX_ENABLE_INTER_PROCESS
+                            completion.shm_leases = std::move(slot->shm_leases);
+#endif
 #ifdef RDX_ENABLE_PERF_PROFILE
                             completion.roundtrip_start_ns = slot->roundtrip_start_ns;
                             completion.sent_ack_ns = slot->sent_ack_ns.load(std::memory_order_acquire);
@@ -471,6 +490,9 @@ class CallActionDriverBase : public OpenCloseNode
 #endif
                             slot->ordered_buffer->complete(slot->seq, std::move(completion));
                         } else {
+#if RDX_ENABLE_INTER_PROCESS
+                            slot->shm_leases.clear();
+#endif
                             slot->ordered_buffer->fail(slot->seq);
                         }
                     }
@@ -818,11 +840,35 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
     }
 
     if (m_output_port) {
-#if RDX_ENABLE_INTRA_PROCESS
+#if RDX_ENABLE_INTRA_PROCESS && RDX_ENABLE_INTER_PROCESS
+        // Activate the exact lease scope matching m_output_port's live downstream transport:
+        // - InProcLeaseScope when any co-located in-process Keep downstream exists (pure composed
+        //   or hybrid fan-out: never touches /dev/shm when composed).
+        // - PosixShmLeaseScope when no in-process Keep downstream exists and an out-of-process
+        //   POSIX SHM Keep downstream exists, so FrameMediator::to_frame_msg() forwards live
+        //   "posix_shm" tokens zero-copy without creating redundant slabs or copies.
+        const bool use_inproc_scope = m_output_port->has_inproc_keep_downstream();
+        const bool use_shm_scope = !use_inproc_scope && m_output_port->has_posix_shm_keep_downstream();
+        std::optional<inproc::InProcLeaseScope> emit_inproc_scope;
+        std::optional<posix_shm::PosixShmLeaseScope> emit_shm_scope;
+        if (use_inproc_scope) {
+            emit_inproc_scope.emplace();
+        } else if (use_shm_scope) {
+            emit_shm_scope.emplace();
+        }
+#elif RDX_ENABLE_INTRA_PROCESS
         // Keep an InProcLeaseScope active across callee result conversion + output enqueue so
         // FrameMediator::to_frame_msg() in Keep mode preserves live "inproc" tokens zero-copy
         // until m_output_port->push_request() pins them on its DeliveryTask.
         inproc::InProcLeaseScope emit_lease_scope;
+#elif RDX_ENABLE_INTER_PROCESS
+        // Keep a PosixShmLeaseScope active across callee result conversion + output enqueue when
+        // m_output_port targets POSIX SHM Keep downstreams so FrameMediator::to_frame_msg()
+        // preserves live "posix_shm" tokens zero-copy until m_output_port->push_request() pins them.
+        std::optional<posix_shm::PosixShmLeaseScope> emit_shm_scope;
+        if (m_output_port->has_posix_shm_keep_downstream()) {
+            emit_shm_scope.emplace();
+        }
 #endif
         auto ret = _internal_process_callee_result(&response_request, &policy, callee_result, delivery_request, downstream);
         if (ret == 0) {
@@ -1152,6 +1198,9 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
                          "[msg_uuid={}] Failed to send concurrent callee request, tombstoning sequence",
                          msg_uuid_str);
             if (slot && !slot->resolved.exchange(true, std::memory_order_acq_rel)) {
+#if RDX_ENABLE_INTER_PROCESS
+                slot->shm_leases.clear();
+#endif
                 if (slot->ordered_buffer) {
                     slot->ordered_buffer->fail(slot->seq);
                 }

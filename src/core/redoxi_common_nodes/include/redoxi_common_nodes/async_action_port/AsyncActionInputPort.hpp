@@ -24,6 +24,10 @@
 #include <redoxi_common_nodes/async_action_port/input_port_concepts.hpp>
 #include <redoxi_common_nodes/async_action_port/AsyncActionInputTypes.hpp>
 #include <redoxi_common_cpp/redoxi_tbb_util.hpp>
+#if RDX_ENABLE_INTER_PROCESS
+#include <redoxi_shared_memory/PosixShmManager.hpp>
+#include <redoxi_common_cpp/posix_shm/posix_shm_token_utils.hpp>
+#endif
 
 // #define ASYNC_INPUT_PORT_USE_TBB_HASH_MAP
 
@@ -136,10 +140,10 @@ class AsyncActionInputPort : public IStartStopProtocol
         }
 #endif
         abort_pop();
+        _reset_queue();
 #if RDX_ENABLE_INTER_PROCESS
         m_action_server.reset();
 #endif
-        _reset_queue();
     }
 
     // useful types
@@ -454,6 +458,34 @@ class AsyncActionInputPort : public IStartStopProtocol
             drained.swap(m_source_data_queue);
         }
         m_queue_cv.notify_all();
+        // Remove drained unpopped items from m_source_data_map and drop their SHM leases outside m_queue_mutex.
+        if (!drained.empty()) {
+#ifdef ASYNC_INPUT_PORT_USE_TBB_HASH_MAP
+            for (const auto &item : drained) {
+                if (item) {
+                    m_source_data_map.erase(to_boost_uuid(item->get_goal_uuid()));
+                }
+            }
+#else
+            {
+                auto locked_map = m_source_data_map.synchronize();
+                for (const auto &item : drained) {
+                    if (item) {
+                        locked_map->erase(to_boost_uuid(item->get_goal_uuid()));
+                    }
+                }
+            }
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+            for (const auto &item : drained) {
+                if (item) {
+                    if constexpr (requires { item->clear_shm_leases(); }) {
+                        item->clear_shm_leases();
+                    }
+                }
+            }
+#endif
+        }
         // Destroy drained items (and any InProcGoalState destructor abort guards) outside m_queue_mutex.
         drained.clear();
     }
@@ -575,6 +607,23 @@ class AsyncActionInputPort : public IStartStopProtocol
         source_data->set_goal_uuid(uuid);
         source_data->set_goal_handle_ready(goal_handle);
 
+#    if RDX_ENABLE_INTER_PROCESS
+        if (posix_shm::goal_has_posix_shm_tokens(*goal)) {
+            std::vector<shared_memory::PosixShmFrameLease> adopted_leases;
+            if (!posix_shm::adopt_goal_shm_leases(*goal, adopted_leases)) {
+                RDX_LOG_WARN(m_node_logger, __func__, false,
+                             "{}", "REJECTED (inproc) goal carrying expired or invalid posix_shm token");
+                if (m_on_goal_rejected_callback) {
+                    m_on_goal_rejected_callback(uuid, goal);
+                }
+                return ActionDownstreamResponse::REJECTED;
+            }
+            if constexpr (requires { source_data->set_shm_leases(std::move(adopted_leases)); }) {
+                source_data->set_shm_leases(std::move(adopted_leases));
+            }
+        }
+#    endif
+
         bool enqueued = false;
         [[maybe_unused]] int64_t queue_size_after = 0;
 #    ifdef RDX_ENABLE_PERF_PROFILE
@@ -662,6 +711,9 @@ class AsyncActionInputPort : public IStartStopProtocol
     virtual rclcpp_action::GoalResponse _on_goal_received(const rclcpp_action::GoalUUID &uuid,
                                                           std::shared_ptr<const ActionGoal_t> goal)
     {
+        if (!goal) {
+            return rclcpp_action::GoalResponse::REJECT;
+        }
         RDX_PERF_NODE_SCOPE(_perf_node_name());
 #ifndef RDX_DISABLE_DEBUG
         auto start_time = std::chrono::high_resolution_clock::now();
@@ -729,6 +781,25 @@ class AsyncActionInputPort : public IStartStopProtocol
         source_data->set_goal(goal);
         source_data->set_goal_uuid(uuid);
         source_data->set_goal_handle_promise(std::make_shared<typename SourceData_t::GoalHandlePromise_t>());
+
+#if RDX_ENABLE_INTER_PROCESS
+        // Adopt independent consumer-PID POSIX SHM leases BEFORE enqueueing source_data
+        // and BEFORE returning ACCEPT_AND_EXECUTE so expired/corrupt tokens are rejected cleanly.
+        if (posix_shm::goal_has_posix_shm_tokens(*goal)) {
+            std::vector<shared_memory::PosixShmFrameLease> adopted_leases;
+            if (!posix_shm::adopt_goal_shm_leases(*goal, adopted_leases)) {
+                RDX_LOG_WARN(m_node_logger, __func__, false,
+                             "{}", "REJECTED goal carrying expired or invalid posix_shm token");
+                if (m_on_goal_rejected_callback) {
+                    m_on_goal_rejected_callback(uuid, goal);
+                }
+                return rclcpp_action::GoalResponse::REJECT;
+            }
+            if constexpr (requires { source_data->set_shm_leases(std::move(adopted_leases)); }) {
+                source_data->set_shm_leases(std::move(adopted_leases));
+            }
+        }
+#endif
 
         // can we push it to the queue?
         bool enqueued = false;
