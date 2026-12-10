@@ -853,20 +853,33 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
         const int32_t rc = shared_memory::PosixShmManager::instance().put_mat(
             output_image, target_encoding, &token_data, &lease);
         if (rc != RDX_SHM_OK || !lease) {
-            RDX_WARN_DEV(nullptr, __func__, "PosixShmManager::put_mat failed with status={} ({})",
-                         rc, rdx_shm_status_str(rc));
-            return (rc != RDX_SHM_OK) ? rc : -1;
-        }
-        record_lease(std::move(lease));
+            if (rc == RDX_SHM_ERR_SLAB_FULL && posix_shm::PosixShmLeaseScope::should_fail_on_slab_full()) {
+                return RDX_SHM_ERR_SLAB_FULL;
+            }
+            if (_storage_options.storage_type == MsgStorageOptions_t::StorageType::Auto) {
+                RDX_LOG_WARN(nullptr, __func__, false,
+                             "PosixShmManager::put_mat failed with status={} ({}); falling back to inline RosSerialized",
+                             rc, rdx_shm_status_str(rc));
+                posix_shm::PosixShmLeaseScope::mark_fallback_to_inline();
+                resolved_storage = ResolvedStorage::RosSerialized;
+            } else {
+                RDX_LOG_WARN(nullptr, __func__, false,
+                             "PosixShmManager::put_mat failed with status={} ({})",
+                             rc, rdx_shm_status_str(rc));
+                return (rc != RDX_SHM_OK) ? rc : -1;
+            }
+        } else {
+            record_lease(std::move(lease));
 
-        copy_envelope_if_needed();
-        frame_msg.raw_image = sensor_msgs::msg::Image{};
-        frame_msg.encoded_image = sensor_msgs::msg::CompressedImage{};
-        posix_shm::populate_ros_shm_token(token_data, frame_msg.shm_token);
-        frame_msg.metadata = m_frame_metadata;
-        make_metadata_compatible(&frame_msg.metadata, output_image);
-        frame_msg.metadata.encoding = target_encoding;
-        return 0;
+            copy_envelope_if_needed();
+            frame_msg.raw_image = sensor_msgs::msg::Image{};
+            frame_msg.encoded_image = sensor_msgs::msg::CompressedImage{};
+            posix_shm::populate_ros_shm_token(token_data, frame_msg.shm_token);
+            frame_msg.metadata = m_frame_metadata;
+            make_metadata_compatible(&frame_msg.metadata, output_image);
+            frame_msg.metadata.encoding = target_encoding;
+            return 0;
+        }
     }
 #endif
 

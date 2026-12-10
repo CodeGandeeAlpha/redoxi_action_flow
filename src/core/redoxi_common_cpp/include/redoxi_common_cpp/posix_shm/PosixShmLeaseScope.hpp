@@ -32,8 +32,12 @@ class REDOXI_COMMON_CPP_PUBLIC PosixShmLeaseScope
   public:
     /**
      * @brief Push this scope onto the current thread's active POSIX SHM lease scope stack.
+     * @param fail_on_slab_full When true, FrameMediator::to_frame_msg() returns RDX_SHM_ERR_SLAB_FULL
+     *        on transient slab saturation instead of immediately falling back to inline RosSerialized,
+     *        allowing AsyncActionOutputPort to backpressure cleanly until a downstream lease releases.
+     *        Defaults to false so direct callers automatically fall back without corrupting metadata.
      */
-    PosixShmLeaseScope() noexcept;
+    explicit PosixShmLeaseScope(bool fail_on_slab_full = false) noexcept;
 
     /**
      * @brief Pop this scope from the current thread's active POSIX SHM lease scope stack.
@@ -50,6 +54,26 @@ class REDOXI_COMMON_CPP_PUBLIC PosixShmLeaseScope
      * @return True if active, false otherwise.
      */
     static bool is_active() noexcept;
+
+    /**
+     * @brief Check whether the active PosixShmLeaseScope requests failing on RDX_SHM_ERR_SLAB_FULL.
+     * @return True if an active scope enabled caller-managed slab-full backpressure, false otherwise.
+     */
+    static bool should_fail_on_slab_full() noexcept;
+
+    /**
+     * @brief Mark the active PosixShmLeaseScope as having fallen back to inline RosSerialized storage.
+     */
+    static void mark_fallback_to_inline() noexcept;
+
+    /**
+     * @brief Query whether any conversion within this scope fell back from POSIX SHM to inline storage.
+     * @return True if mark_fallback_to_inline() was recorded on this scope, false otherwise.
+     */
+    bool did_fallback_to_inline() const noexcept
+    {
+        return m_fell_back_to_inline;
+    }
 
     /**
      * @brief Record a lease into the currently active thread-local PosixShmLeaseScope, if any.
@@ -91,6 +115,8 @@ class REDOXI_COMMON_CPP_PUBLIC PosixShmLeaseScope
 
   private:
     PosixShmLeaseScope *m_previous{nullptr};
+    bool m_fail_on_slab_full{false};
+    bool m_fell_back_to_inline{false};
     std::vector<PosixShmFrameLease> m_leases;
 };
 

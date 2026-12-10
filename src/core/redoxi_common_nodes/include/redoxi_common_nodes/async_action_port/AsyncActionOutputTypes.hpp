@@ -977,6 +977,29 @@ class DefaultDownstreamSpec
     }
 
     /**
+     * @brief Query whether this downstream is an isolated best-effort passive observer.
+     * @details When true, the output port never escalates this downstream to NoDrop, excludes it
+     *          from required precondition waits, drops frames in O(1) before materialization when
+     *          absent or busy, and dispatches non-blockingly so slow or crashed observers never
+     *          stall required sibling downstreams or terminal Flush barriers.
+     * @return True if passive-observer isolation is enabled, false for required/active downstreams.
+     */
+    virtual bool get_passive_observer() const
+    {
+        return this->passive_observer;
+    }
+
+    /**
+     * @brief Configure whether this downstream is an isolated best-effort passive observer.
+     * @param passive True to isolate this downstream as a non-blocking best-effort observer,
+     *                false to preserve standard required/active delivery semantics.
+     */
+    virtual void set_passive_observer(bool passive)
+    {
+        this->passive_observer = passive;
+    }
+
+    /**
      * @brief Validate sliding-window configuration invariants for this downstream specification.
      * @return True if configuration is valid (max_in_flight > 0), false otherwise.
      */
@@ -1114,6 +1137,9 @@ class DefaultDownstreamSpec
     //! Watchdog timeout for reclaiming stale in-flight slots (<= 0 disables watchdog)
     TimeUnit_t in_flight_watchdog_timeout{DefaultInFlightWatchdogTimeout};
 
+    //! Whether this downstream is an isolated best-effort passive observer
+    bool passive_observer{false};
+
     //! Whether to use debug publish
     bool create_debug_pub{false};
 
@@ -1135,6 +1161,7 @@ class DefaultDownstreamSpec
               JS_MEMBER(inter_process_payload_policy),
               JS_MEMBER(max_in_flight),
               JS_MEMBER(in_flight_watchdog_timeout),
+              JS_MEMBER(passive_observer),
               JS_MEMBER(create_debug_pub),
               JS_MEMBER(debug_topic_source_data_sending),
               JS_MEMBER(debug_topic_source_data_succeeded),

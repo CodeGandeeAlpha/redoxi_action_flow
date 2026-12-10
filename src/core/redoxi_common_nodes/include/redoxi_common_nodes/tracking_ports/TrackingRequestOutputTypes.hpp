@@ -171,7 +171,10 @@ class DeliveryRequest : public DeliveryRequestBase
         const auto &source_data = this->m_source_data;
 
         goal.detections = source_data.get_detections();
-        source_data.get_primary_frame().to_frame_mediator().to_frame_msg(goal.frame_bundle.primary_frame);
+        const int ret = source_data.get_primary_frame().to_frame_mediator().to_frame_msg(goal.frame_bundle.primary_frame);
+        if (ret != 0) {
+            return ret;
+        }
         // standard properties will be set by the base class
 
         return 0;

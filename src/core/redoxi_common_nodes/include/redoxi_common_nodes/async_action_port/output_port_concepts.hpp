@@ -402,6 +402,14 @@ concept DownstreamSpecConcept = requires(T t)
             std::declval<typename T::DeliveryPolicy_t::RetryPolicyType_t::DurationType_t>())
         } -> std::same_as<void>;
 
+    //! Must have methods to get and set passive observer isolation flag
+    {
+        std::declval<const T &>().get_passive_observer()
+        } -> std::same_as<bool>;
+    {
+        std::declval<T &>().set_passive_observer(std::declval<bool>())
+        } -> std::same_as<void>;
+
     //! Must have method to get debug publish flag
     {
         std::declval<const T &>().get_use_debug_publish()

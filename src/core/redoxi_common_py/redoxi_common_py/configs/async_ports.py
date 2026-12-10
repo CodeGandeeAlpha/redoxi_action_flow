@@ -148,6 +148,13 @@ class DownstreamSpec(commonTypes.JsonConvertible):
         Liveness watchdog timeout in microseconds for reclaiming stale in-flight
         window slots when a peer stalls or crashes (defaults to ``10_000_000``,
         i.e., 10 seconds). Values ``<= 0`` disable watchdog reclamation.
+    passive_observer : bool
+        Whether this downstream is an isolated best-effort passive observer
+        (defaults to ``False``). When ``True``, the output port never escalates
+        this downstream to ``NoDrop`` (even on ``Flush``/``Terminate``), excludes
+        it from required precondition waits, drops frames in O(1) before SHM or
+        DDS materialization when absent or busy, and dispatches asynchronously
+        without blocking sibling required downstreams.
     create_debug_pub : bool
         Whether to create per-downstream debug visualization publishers.
     debug_topic_source_data_sending : str | None
@@ -182,6 +189,10 @@ class DownstreamSpec(commonTypes.JsonConvertible):
     in_flight_watchdog_timeout: int = field(
         default=commonTypes.DefaultSettings.in_flight_watchdog_timeout,
         validator=_validate_strict_int,
+    )
+    passive_observer: bool = field(
+        default=False,
+        validator=av.instance_of(bool),
     )
     create_debug_pub: bool = field(default=False)
     debug_topic_source_data_sending: str | None = field(default=None)

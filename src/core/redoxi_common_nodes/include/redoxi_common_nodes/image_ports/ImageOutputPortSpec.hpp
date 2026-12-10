@@ -384,7 +384,10 @@ class DeliveryRequest : public DeliveryRequestBase
         {
             const auto &primary_frame = m_source_data.get_primary_frame();
             auto fm = primary_frame.to_frame_mediator();
-            fm.to_frame_msg(goal.frame_bundle.primary_frame);
+            const int ret = fm.to_frame_msg(goal.frame_bundle.primary_frame);
+            if (ret != 0) {
+                return ret;
+            }
         }
 
         // fill secondary frames
@@ -394,7 +397,10 @@ class DeliveryRequest : public DeliveryRequestBase
             for (size_t i = 0; i < secondary_frames.size(); ++i) {
                 const auto &frame = secondary_frames[i];
                 auto fm = frame.to_frame_mediator();
-                fm.to_frame_msg(goal.frame_bundle.secondary_frames[i]);
+                const int ret = fm.to_frame_msg(goal.frame_bundle.secondary_frames[i]);
+                if (ret != 0) {
+                    return ret;
+                }
             }
         }
 

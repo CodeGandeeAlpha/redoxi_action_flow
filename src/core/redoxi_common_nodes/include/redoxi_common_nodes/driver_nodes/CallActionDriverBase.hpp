@@ -761,7 +761,17 @@ template <AsyncActionInputPortConcept InputPortType,
 bool CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
     _wait_for_barrier_emitted(uint64_t target_seq, bool require_zero_active)
 {
+    constexpr auto kWarnThreshold = std::chrono::milliseconds(500);
+    constexpr auto kWarnInterval = std::chrono::milliseconds(1000);
+    bool waiting = false;
+    bool warned = false;
+    std::chrono::steady_clock::time_point wait_start{};
+    std::chrono::steady_clock::time_point last_warn{};
     while (true) {
+        bool emit_warn = false;
+        int64_t elapsed_ms = 0;
+        int64_t active_snapshot = 0;
+        uint64_t completed_snapshot = 0;
         {
             std::unique_lock<std::mutex> lock(m_concurrency_mutex);
             const bool done = m_concurrency_cv.wait_for(
@@ -779,8 +789,38 @@ bool CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
                 return false;
             }
             if (done) {
+                if (warned) {
+                    elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - wait_start)
+                                     .count();
+                }
+                lock.unlock();
+                if (warned) {
+                    RDX_LOG_WARN(this, __func__, false,
+                                 "Ordered barrier wait resolved after {}ms (target_seq={})",
+                                 elapsed_ms, target_seq);
+                }
                 return true;
             }
+            const auto now = std::chrono::steady_clock::now();
+            if (!waiting) {
+                waiting = true;
+                wait_start = now - std::chrono::milliseconds(50);
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - wait_start);
+            if (elapsed >= kWarnThreshold && (!warned || (now - last_warn) >= kWarnInterval)) {
+                emit_warn = true;
+                warned = true;
+                last_warn = now;
+                elapsed_ms = elapsed.count();
+                active_snapshot = m_active_callee_calls;
+                completed_snapshot = m_completed_emit_count;
+            }
+        }
+        if (emit_warn) {
+            RDX_LOG_WARN(this, __func__, false,
+                         "Ordered barrier wait stalled {}ms (target_seq={}, completed_emit_count={}, active_callee_calls={}/{})",
+                         elapsed_ms, target_seq, completed_snapshot, active_snapshot, m_max_concurrent_calls);
         }
         if (m_callee_port) {
             m_callee_port->check_in_flight_watchdogs(false);
@@ -794,7 +834,17 @@ template <AsyncActionInputPortConcept InputPortType,
 bool CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
     _acquire_concurrency_permit()
 {
+    constexpr auto kWarnThreshold = std::chrono::milliseconds(500);
+    constexpr auto kWarnInterval = std::chrono::milliseconds(1000);
+    bool waiting = false;
+    bool warned = false;
+    std::chrono::steady_clock::time_point wait_start{};
+    std::chrono::steady_clock::time_point last_warn{};
     while (true) {
+        bool emit_warn = false;
+        int64_t elapsed_ms = 0;
+        int64_t active_snapshot = 0;
+        uint64_t completed_snapshot = 0;
         {
             std::unique_lock<std::mutex> lock(m_concurrency_mutex);
             const bool ready = m_concurrency_cv.wait_for(
@@ -809,8 +859,38 @@ bool CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
             }
             if (ready) {
                 ++m_active_callee_calls;
+                if (warned) {
+                    elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - wait_start)
+                                     .count();
+                }
+                lock.unlock();
+                if (warned) {
+                    RDX_LOG_WARN(this, __func__, false,
+                                 "Callee concurrency permit wait resolved after {}ms (max_concurrent_calls={})",
+                                 elapsed_ms, m_max_concurrent_calls);
+                }
                 return true;
             }
+            const auto now = std::chrono::steady_clock::now();
+            if (!waiting) {
+                waiting = true;
+                wait_start = now - std::chrono::milliseconds(50);
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - wait_start);
+            if (elapsed >= kWarnThreshold && (!warned || (now - last_warn) >= kWarnInterval)) {
+                emit_warn = true;
+                warned = true;
+                last_warn = now;
+                elapsed_ms = elapsed.count();
+                active_snapshot = m_active_callee_calls;
+                completed_snapshot = m_completed_emit_count;
+            }
+        }
+        if (emit_warn) {
+            RDX_LOG_WARN(this, __func__, false,
+                         "Callee concurrency permit wait stalled {}ms (active_callee_calls={}/{}, completed_emit_count={})",
+                         elapsed_ms, active_snapshot, m_max_concurrent_calls, completed_snapshot);
         }
         if (m_callee_port) {
             m_callee_port->check_in_flight_watchdogs(false);
@@ -1248,6 +1328,12 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
                 aborted.code = rclcpp_action::ResultCode::ABORTED;
                 return aborted;
             }
+            constexpr auto kWarnThreshold = std::chrono::milliseconds(500);
+            constexpr auto kWarnInterval = std::chrono::milliseconds(1000);
+            bool waiting = false;
+            bool warned = false;
+            std::chrono::steady_clock::time_point wait_start{};
+            std::chrono::steady_clock::time_point last_warn{};
             while (true) {
                 if (m_concurrent_aborting.load(std::memory_order_acquire) || !rclcpp::ok()) {
                     CalleeWrappedResult_t aborted{};
@@ -1255,7 +1341,36 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
                     return aborted;
                 }
                 if (result_fut.wait_for(std::chrono::milliseconds(50)) == std::future_status::ready) {
-                    return result_fut.get();
+                    auto wrapped = result_fut.get();
+                    if (warned) {
+                        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                    std::chrono::steady_clock::now() - wait_start)
+                                                    .count();
+                        RDX_LOG_WARN(
+                            this, __func__, false,
+                            "Callee get_result wait on downstream '{}' (action='{}') resolved after {}ms (result_code={})",
+                            downstream.get_downstream_spec().get_name(),
+                            downstream.get_downstream_spec().get_action_name(),
+                            elapsed_ms,
+                            static_cast<int>(wrapped.code));
+                    }
+                    return wrapped;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (!waiting) {
+                    waiting = true;
+                    wait_start = now - std::chrono::milliseconds(50);
+                }
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - wait_start);
+                if (elapsed >= kWarnThreshold && (!warned || (now - last_warn) >= kWarnInterval)) {
+                    warned = true;
+                    last_warn = now;
+                    RDX_LOG_WARN(
+                        this, __func__, false,
+                        "Callee get_result wait stalled {}ms on downstream '{}' (action='{}')",
+                        elapsed.count(),
+                        downstream.get_downstream_spec().get_name(),
+                        downstream.get_downstream_spec().get_action_name());
                 }
                 if (m_callee_port) {
                     m_callee_port->check_in_flight_watchdogs(false);

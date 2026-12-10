@@ -190,7 +190,10 @@ class DeliveryRequest : public DeliveryRequestBase
 
         goal.track_targets = source_data.get_track_targets();
         auto fm = source_data.get_primary_frame().to_frame_mediator();
-        fm.to_frame_msg(goal.frame_bundle.primary_frame);
+        const int ret = fm.to_frame_msg(goal.frame_bundle.primary_frame);
+        if (ret != 0) {
+            return ret;
+        }
         target_data.frame_data = source_data.get_primary_frame();
 
         // standard properties will be set by the base class

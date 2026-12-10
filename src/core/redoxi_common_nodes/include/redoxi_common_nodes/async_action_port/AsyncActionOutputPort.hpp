@@ -102,6 +102,8 @@ class AsyncActionOutputPort : public IStartStopProtocol
     using WrappedResult_t = typename GoalHandle_t::WrappedResult;
     using ResultFuture_t = std::shared_future<WrappedResult_t>;
     using ResultPromise_t = std::promise<WrappedResult_t>;
+    using GoalResponseCallback_t =
+        decltype(std::declval<typename DeliveryRequest_t::SendGoalOptions_t>().goal_response_callback);
     using ResultCallback_t = decltype(std::declval<typename DeliveryRequest_t::SendGoalOptions_t>().result_callback);
 
   private:
@@ -153,7 +155,12 @@ class AsyncActionOutputPort : public IStartStopProtocol
     struct DownstreamWindowState {
         int64_t max_in_flight{4};
         TimeUnit_t watchdog_timeout{std::chrono::duration_cast<TimeUnit_t>(std::chrono::seconds(10))};
+        bool passive_observer{false};
         int64_t in_flight{0};
+        std::atomic<int64_t> atomic_in_flight{0};
+        std::atomic<uint64_t> passive_dropped_count{0};
+        std::atomic<uint64_t> passive_dispatched_count{0};
+        std::atomic<uint64_t> passive_rejected_count{0};
         std::vector<std::shared_ptr<InFlightEntry>> active_entries;
     };
 
@@ -162,7 +169,82 @@ class AsyncActionOutputPort : public IStartStopProtocol
         std::condition_variable cv;
         std::vector<std::shared_ptr<DownstreamWindowState>> windows;
         std::atomic<bool> stopping{false};
+#if RDX_ENABLE_INTER_PROCESS
+        std::atomic<uint64_t> shm_release_epoch{0};
+#endif
     };
+
+#if RDX_ENABLE_INTER_PROCESS
+    //! RAII helper ensuring POSIX SHM producer/consumer leases are dropped BEFORE waking
+    //! any backpressure waiter on WindowControlBlock::shm_release_epoch.
+    struct ScopedShmLeaseRelease {
+        std::shared_ptr<WindowControlBlock> window_cb;
+        std::vector<shared_memory::PosixShmFrameLease> leases;
+        ~ScopedShmLeaseRelease() noexcept
+        {
+            if (!leases.empty()) {
+                leases.clear();
+                if (window_cb) {
+                    try {
+                        {
+                            std::lock_guard<std::mutex> lock(window_cb->mutex);
+                            window_cb->shm_release_epoch.fetch_add(1, std::memory_order_release);
+                        }
+                        window_cb->cv.notify_all();
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+    };
+#endif
+
+    //! Thresholds for release-visible stall diagnostics (zero overhead on fast path).
+    inline static constexpr std::chrono::milliseconds kWindowBackpressureWarnThreshold{500};
+    inline static constexpr std::chrono::milliseconds kWindowBackpressureWarnInterval{1000};
+    inline static constexpr std::chrono::milliseconds kPassiveOpWarnThreshold{100};
+
+    //! Lightweight RAII duration guard logging a warning if a passive observer operation stalls.
+    struct ScopedPassiveDurationGuard {
+        const AsyncActionOutputPort *port;
+        const char *op_name;
+        size_t ds_idx;
+        std::chrono::steady_clock::time_point start_tp;
+        ~ScopedPassiveDurationGuard() noexcept
+        {
+            if (port == nullptr) {
+                return;
+            }
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - start_tp)
+                                        .count();
+            if (elapsed_ms >= kPassiveOpWarnThreshold.count()) {
+                try {
+                    std::string ds_name;
+                    std::string action_name;
+                    if (ds_idx < port->m_downstreams.size()) {
+                        ds_name = port->m_downstreams[ds_idx].get_downstream_spec().get_name();
+                        action_name = port->m_downstreams[ds_idx].get_downstream_spec().get_action_name();
+                    }
+                    RDX_LOG_WARN(
+                        port->m_node_logger, op_name, false,
+                        "Passive observer operation '{}' on downstream '{}' (action='{}') took {}ms",
+                        op_name, ds_name, action_name, elapsed_ms);
+                } catch (...) {
+                }
+            }
+        }
+    };
+
+#if RDX_ENABLE_INTER_PROCESS
+    struct PassiveSendState {
+        std::shared_ptr<WindowControlBlock> window_cb;
+        std::shared_ptr<DownstreamWindowState> window;
+        std::shared_ptr<InFlightEntry> entry;
+        std::mutex callback_mutex;
+        GoalResponseCallback_t user_goal_response_callback;
+    };
+#endif
 
   public:
     // returned by sync action sender
@@ -214,6 +296,12 @@ class AsyncActionOutputPort : public IStartStopProtocol
             RDX_INFO_DEV(m_node_logger, __func__, false, "Waiting for all {} downstreams to be online...", m_downstreams.size());
             for (size_t i = 0; i < m_downstreams.size(); ++i) {
                 auto &ds = m_downstreams[i];
+                if (ds.get_downstream_spec().get_passive_observer()) {
+                    RDX_INFO_DEV(m_node_logger, __func__, false,
+                                 "Skipping startup online wait for passive observer downstream '{}'",
+                                 ds.get_downstream_spec().get_action_name());
+                    continue;
+                }
                 RDX_INFO_DEV(m_node_logger, __func__, false, "Connecting to downstream '{}'...", ds.get_downstream_spec().get_action_name());
 #if RDX_ENABLE_INTRA_PROCESS && !RDX_ENABLE_INTER_PROCESS
                 const std::string resolved_name = _get_downstream_resolved_action_name(i);
@@ -489,6 +577,79 @@ class AsyncActionOutputPort : public IStartStopProtocol
     }
 
     /**
+     * @brief Get the number of frames dropped locally or rejected synchronously for a passive observer downstream.
+     * @param downstream_index Zero-based index into get_downstreams().
+     * @return Cumulative dropped count for this downstream, or 0 if index is out of range.
+     */
+    uint64_t get_passive_dropped_count(size_t downstream_index) const
+    {
+        std::lock_guard<std::mutex> lock(m_window_state->mutex);
+        if (downstream_index >= m_window_state->windows.size() || !m_window_state->windows[downstream_index]) {
+            return 0;
+        }
+        return m_window_state->windows[downstream_index]->passive_dropped_count.load(std::memory_order_acquire);
+    }
+
+    /**
+     * @brief Get the number of frames dispatched to a passive observer downstream.
+     * @details Counts accepted intra-process handoffs and asynchronously submitted DDS goals.
+     * @param downstream_index Zero-based index into get_downstreams().
+     * @return Cumulative dispatched count for this downstream, or 0 if index is out of range.
+     */
+    uint64_t get_passive_dispatched_count(size_t downstream_index) const
+    {
+        std::lock_guard<std::mutex> lock(m_window_state->mutex);
+        if (downstream_index >= m_window_state->windows.size() || !m_window_state->windows[downstream_index]) {
+            return 0;
+        }
+        return m_window_state->windows[downstream_index]->passive_dispatched_count.load(std::memory_order_acquire);
+    }
+
+    /**
+     * @brief Get the number of asynchronous DDS goal rejections received for a passive observer downstream.
+     * @details Incremented inside goal_response_callback when a remote passive action server returns
+     *          a null goal handle and the port immediately reclaims its window slot and SHM leases.
+     * @param downstream_index Zero-based index into get_downstreams().
+     * @return Cumulative async rejection count for this downstream, or 0 if index is out of range.
+     */
+    uint64_t get_passive_rejected_count(size_t downstream_index) const
+    {
+        std::lock_guard<std::mutex> lock(m_window_state->mutex);
+        if (downstream_index >= m_window_state->windows.size() || !m_window_state->windows[downstream_index]) {
+            return 0;
+        }
+        return m_window_state->windows[downstream_index]->passive_rejected_count.load(std::memory_order_acquire);
+    }
+
+    /**
+     * @brief Reset all per-downstream passive observer atomic counters to zero.
+     */
+    void reset_passive_counters()
+    {
+        std::lock_guard<std::mutex> lock(m_window_state->mutex);
+        for (const auto &window : m_window_state->windows) {
+            if (window) {
+                window->passive_dropped_count.store(0, std::memory_order_release);
+                window->passive_dispatched_count.store(0, std::memory_order_release);
+                window->passive_rejected_count.store(0, std::memory_order_release);
+            }
+        }
+    }
+
+    /**
+     * @brief Query whether any required downstream currently has sliding-window capacity available.
+     * @details Evaluates only required (!passive_observer) downstreams whenever at least one
+     *          required downstream is configured. If all configured downstreams are passive
+     *          observers, returns true to permit non-blocking best-effort progression. Returns
+     *          false if no downstreams are configured.
+     * @return True if delivery may proceed without blocking on required downstreams, false otherwise.
+     */
+    bool has_any_ready_downstream() const
+    {
+        return _check_delivery_precondition(DeliveryPrecondition::AnyDownstreamReady);
+    }
+
+    /**
      * @brief Sweep all configured downstreams and reclaim expired in-flight entries via the watchdog.
      * @param require_saturated If true, only sweep downstreams whose window is currently saturated
      *                          (in_flight >= max_in_flight). If false, sweep any downstream with
@@ -729,6 +890,12 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 continue;
             }
 #    endif
+            if (m_downstreams[i].get_downstream_spec().get_passive_observer()) {
+                auto client = m_downstreams[i].get_action_client();
+                if (!client || !client->action_server_is_ready()) {
+                    continue;
+                }
+            }
             if (_should_use_posix_shm_for_external(m_downstreams[i])) {
                 return true;
             }
@@ -1174,8 +1341,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
     virtual int _create_target_data(TargetData_t &target_data, const DeliveryRequest_t &request)
     {
         RDX_PERF_SCOPE("out_to_target_data");
-        request.to_target_data(target_data);
-        return 0;
+        return request.to_target_data(target_data);
     }
 
     /**
@@ -1303,40 +1469,59 @@ class AsyncActionOutputPort : public IStartStopProtocol
             request_precondition = request_delivery_policy->get_precondition();
         }
 
-        // resolve effective drop policy across downstreams
+        // partition downstreams into required (!passive_observer) and passive (passive_observer)
+        std::vector<size_t> required_indices;
+        std::vector<size_t> passive_indices;
+        required_indices.reserve(m_downstreams.size());
+        passive_indices.reserve(m_downstreams.size());
+        for (size_t i = 0; i < m_downstreams.size(); ++i) {
+            if (m_downstreams[i].get_downstream_spec().get_passive_observer()) {
+                passive_indices.push_back(i);
+            } else {
+                required_indices.push_back(i);
+            }
+        }
+        const bool all_passive = !m_downstreams.empty() && required_indices.empty();
+
+        // resolve effective drop policy across required downstreams only
+        // passive observers ALWAYS resolve to DropAsNeeded and never escalate to NoDrop
         bool any_no_drop = false;
-        bool all_no_drop = !m_downstreams.empty();
-        for (const auto &ds : m_downstreams) {
+        bool all_no_drop = !required_indices.empty();
+        for (size_t ds_idx : required_indices) {
             const bool ds_no_drop =
-                (_resolve_effective_drop_strategy(ds, request_delivery_policy) == DropStrategy::NoDrop);
+                (_resolve_effective_drop_strategy(m_downstreams[ds_idx], request_delivery_policy) == DropStrategy::NoDrop);
             any_no_drop |= ds_no_drop;
             all_no_drop &= ds_no_drop;
         }
-        if (request_delivery_policy && request_delivery_policy->get_drop_strategy() == DropStrategy::NoDrop) {
+        if (!all_passive && !required_indices.empty() &&
+            request_delivery_policy &&
+            request_delivery_policy->get_drop_strategy() == DropStrategy::NoDrop) {
             any_no_drop = true;
-            if (!m_downstreams.empty()) {
-                all_no_drop = true;
-            }
+            all_no_drop = true;
         }
 
         // evaluate preconditions and local droppable window availability without sending Ping RPCs
+        // when at least one required downstream exists, evaluate ONLY required downstreams;
+        // when all downstreams are passive, allow best-effort progression without blocking
         bool precondition_satisfied = false;
-        if (request_precondition == DeliveryPrecondition::AnyDownstreamReady ||
-            request_precondition == DeliveryPrecondition::AllDownstreamsReady) {
+        if (all_passive) {
+            precondition_satisfied = !_is_aborting_or_shutting_down();
+        } else if (request_precondition == DeliveryPrecondition::AnyDownstreamReady ||
+                   request_precondition == DeliveryPrecondition::AllDownstreamsReady) {
             RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID,
                          "Evaluating local sliding-window precondition (no Ping), wait={}",
                          any_no_drop ? "true" : "false");
-            precondition_satisfied = _wait_or_check_precondition(request_precondition, any_no_drop);
+            precondition_satisfied = _wait_or_check_precondition(request_precondition, any_no_drop, required_indices);
         } else if (request_precondition == DeliveryPrecondition::DontCare ||
                    request_precondition == DeliveryPrecondition::NoPrecondition) {
-            if (!m_downstreams.empty() && !any_no_drop) {
-                // Every downstream is droppable: drop locally BEFORE target-data construction if all windows are full
+            if (!required_indices.empty() && !any_no_drop) {
+                // Every required downstream is droppable: drop locally BEFORE target-data construction if all required windows are full
                 precondition_satisfied =
-                    _wait_or_check_precondition(DeliveryPrecondition::AnyDownstreamReady, false);
-            } else if (m_downstreams.size() == 1 && all_no_drop) {
-                // Single NoDrop downstream: wait locally before building target data so abort avoids wasted copies
+                    _wait_or_check_precondition(DeliveryPrecondition::AnyDownstreamReady, false, required_indices);
+            } else if (required_indices.size() == 1 && all_no_drop) {
+                // Single NoDrop required downstream: wait locally before building target data so abort avoids wasted copies
                 precondition_satisfied =
-                    _wait_or_check_precondition(DeliveryPrecondition::AllDownstreamsReady, true);
+                    _wait_or_check_precondition(DeliveryPrecondition::AllDownstreamsReady, true, required_indices);
             } else {
                 RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID, "{}",
                              "Precondition is set to dont care or no precondition, proceed with delivery");
@@ -1345,15 +1530,19 @@ class AsyncActionOutputPort : public IStartStopProtocol
         }
 
         if (!precondition_satisfied) {
+            if (!_is_aborting_or_shutting_down()) {
+                for (size_t ds_idx : passive_indices) {
+                    _increment_passive_dropped_count(ds_idx);
+                }
+            }
             RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Precondition is not satisfied or dropped locally");
             return DeliveryResult_t{DeliveryResultCode::NotTried};
         }
 
         RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID, "{}", "Precondition is satisfied, start delivery ...");
 
-        // create target delivery data
-        const bool pure_detach = m_has_detach_downstream && !needs_outgoing_frame_payload();
-        TargetData_t target_data;
+        // O(1) pre-materialization fast-drop for passive downstreams + transport classification
+        // BEFORE creating TargetData, allocating POSIX SHM, or serializing DDS payloads.
 #if RDX_ENABLE_INTRA_PROCESS
         _ensure_downstream_bindings_initialized();
         using EndpointPtr_t = std::shared_ptr<inproc::InProcActionEndpoint<ActionType_t>>;
@@ -1365,19 +1554,43 @@ class AsyncActionOutputPort : public IStartStopProtocol
         std::vector<ExternalKeepTransport> ds_ext_transport(
             m_downstreams.size(), ExternalKeepTransport::None);
         bool has_shm_keep = false;
+        bool has_required_shm_keep = false;
 #    if RDX_ENABLE_INTRA_PROCESS
         bool has_inline_dds_keep = false;
 #    endif
 #endif
+        std::vector<bool> ds_deliver_enabled(m_downstreams.size(), true);
+        size_t enabled_downstream_count = 0;
+        bool enabled_has_keep = false;
+        bool enabled_has_detach = false;
         for (size_t i = 0; i < m_downstreams.size(); ++i) {
+            const bool is_passive_ds = m_downstreams[i].get_downstream_spec().get_passive_observer();
+            if (is_passive_ds) {
+                if (!_is_passive_downstream_ready_and_available(
+                        i
 #if RDX_ENABLE_INTRA_PROCESS
-            resolved_endpoints[i] = _resolve_inproc_endpoint(i);
+                        ,
+                        &resolved_endpoints[i]
 #endif
+                        )) {
+                    ds_deliver_enabled[i] = false;
+                    _increment_passive_dropped_count(i);
+                    continue;
+                }
+            } else {
+#if RDX_ENABLE_INTRA_PROCESS
+                resolved_endpoints[i] = _resolve_inproc_endpoint(i);
+#endif
+            }
+
+            ++enabled_downstream_count;
             const bool is_keep =
                 (m_downstreams[i].get_downstream_spec().get_frame_payload_policy() != FramePayloadPolicy::Detach);
             if (!is_keep) {
+                enabled_has_detach = true;
                 continue;
             }
+            enabled_has_keep = true;
 #if RDX_ENABLE_INTRA_PROCESS
             if (resolved_endpoints[i] != nullptr) {
                 has_inproc_keep = true;
@@ -1389,6 +1602,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
             if (_should_use_posix_shm_for_external(m_downstreams[i])) {
                 ds_ext_transport[i] = ExternalKeepTransport::PosixShm;
                 has_shm_keep = true;
+                if (!is_passive_ds) {
+                    has_required_shm_keep = true;
+                }
             } else {
                 ds_ext_transport[i] = ExternalKeepTransport::InlineDds;
 #    if RDX_ENABLE_INTRA_PROCESS
@@ -1398,50 +1614,69 @@ class AsyncActionOutputPort : public IStartStopProtocol
 #endif
         }
 
+        // If every configured downstream was a passive observer that dropped in O(1),
+        // skip TargetData creation, POSIX SHM allocation, and DDS serialization completely.
+        if (!m_downstreams.empty() && enabled_downstream_count == 0) {
+            RDX_INFO_DEV(m_node_logger, __func__, PRINT_THREAD_ID, "{}",
+                         "All passive observer downstreams unavailable or busy; dropped in O(1) before materialization");
+            return DeliveryResult_t{DeliveryResultCode::NotTried};
+        }
+
+        // create target delivery data (ignoring pre-dropped passive downstreams)
+        const bool pure_detach =
+            !m_downstreams.empty() &&
+            enabled_has_detach &&
+            !enabled_has_keep &&
+            !_has_pixel_consuming_publisher();
+        TargetData_t target_data;
+
 #if RDX_ENABLE_INTRA_PROCESS
         std::vector<inproc::InProcFrameLease> task_inproc_leases;
 #endif
 #if RDX_ENABLE_INTER_PROCESS
         std::vector<shared_memory::PosixShmFrameLease> task_shm_leases;
+        bool task_shm_fell_back = false;
 #endif
+        int create_target_ret = 0;
 #if RDX_ENABLE_INTRA_PROCESS
         if (!pure_detach && has_inproc_keep) {
             inproc::InProcLeaseScope lease_scope;
-            _create_target_data_with_policy(
+            create_target_ret = _create_target_data_with_policy(
                 target_data, task.get_request(), FramePayloadPolicy::Keep);
-            task_inproc_leases = lease_scope.take_leases();
-            // Also pin any pre-existing "inproc" tokens copied directly without FrameMediator::to_frame_msg()
-            // (e.g., DocumentOutputSpec and GetTrackTargetsOutputSpec struct copies).
-            inproc::pin_goal_inproc_tokens(target_data.get_goal(), task_inproc_leases);
+            if (create_target_ret == 0) {
+                task_inproc_leases = lease_scope.take_leases();
+                // Also pin any pre-existing "inproc" tokens copied directly without FrameMediator::to_frame_msg()
+                // (e.g., DocumentOutputSpec and GetTrackTargetsOutputSpec struct copies).
+                inproc::pin_goal_inproc_tokens(target_data.get_goal(), task_inproc_leases);
 #    if RDX_ENABLE_INTER_PROCESS
-            if (posix_shm::goal_has_posix_shm_tokens(target_data.get_goal())) {
-                (void)_pin_missing_goal_shm_tokens(target_data.get_goal(), task_shm_leases);
-            }
+                if (posix_shm::goal_has_posix_shm_tokens(target_data.get_goal())) {
+                    (void)_pin_missing_goal_shm_tokens(target_data.get_goal(), task_shm_leases);
+                }
 #    endif
+            }
         } else
 #endif
 #if RDX_ENABLE_INTER_PROCESS
         if (!pure_detach && has_shm_keep) {
-            _hint_posix_shm_node_name();
-            posix_shm::PosixShmLeaseScope shm_scope;
-            _create_target_data_with_policy(
-                target_data, task.get_request(), FramePayloadPolicy::Keep);
-            task_shm_leases = shm_scope.take_leases();
-            // Pin any pre-existing "posix_shm" tokens copied directly via struct-copy specs
-            // (e.g., DocumentOutputSpec and GetTrackTargetsOutputSpec) without re-acquiring
-            // slots already owned by shm_scope.
-            (void)_pin_missing_goal_shm_tokens(target_data.get_goal(), task_shm_leases);
+            create_target_ret = _create_posix_shm_target_data_with_backpressure(
+                target_data,
+                task.get_request(),
+                has_required_shm_keep && any_no_drop,
+                task_shm_leases,
+                &task_shm_fell_back);
 #    if RDX_ENABLE_INTRA_PROCESS
-            inproc::pin_goal_inproc_tokens(target_data.get_goal(), task_inproc_leases);
+            if (create_target_ret == 0) {
+                inproc::pin_goal_inproc_tokens(target_data.get_goal(), task_inproc_leases);
+            }
 #    endif
         } else
 #endif
         {
-            _create_target_data_with_policy(
+            create_target_ret = _create_target_data_with_policy(
                 target_data,
                 task.get_request(),
                 pure_detach ? FramePayloadPolicy::Detach : FramePayloadPolicy::Keep);
-            if (!pure_detach) {
+            if (create_target_ret == 0 && !pure_detach) {
 #if RDX_ENABLE_INTRA_PROCESS
                 inproc::pin_goal_inproc_tokens(target_data.get_goal(), task_inproc_leases);
 #endif
@@ -1451,6 +1686,15 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 }
 #endif
             }
+        }
+
+        if (create_target_ret != 0) {
+            if (!_is_aborting_or_shutting_down()) {
+                RDX_LOG_ERROR(m_node_logger, __func__, false,
+                              "Failed to construct delivery TargetData (ret={}); refusing to send incomplete goal",
+                              create_target_ret);
+            }
+            return DeliveryResult_t{DeliveryResultCode::TriedButFailed};
         }
 #ifdef RDX_ENABLE_PERF_PROFILE
         const int64_t _rdx_target_fn = ::redoxi_works::perf_detail::extract_goal_frame_num(target_data.get_goal());
@@ -1523,7 +1767,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 !has_shm_keep &&
                 !has_inline_dds_keep &&
 #    endif
-                !m_has_detach_downstream &&
+                !enabled_has_detach &&
                 inproc_keep_count == 1 &&
                 !m_cb_on_deliver_to_downstream_finish &&
                 !m_cb_on_deliver_task_finish &&
@@ -1532,8 +1776,8 @@ class AsyncActionOutputPort : public IStartStopProtocol
 #if RDX_ENABLE_INTER_PROCESS
             std::optional<TargetData_t> shm_target_data;
             std::vector<shared_memory::PosixShmFrameLease> shm_target_leases;
-            bool shm_materialization_attempted = false;
-            bool shm_materialization_failed = false;
+            bool shm_materialization_attempted = task_shm_fell_back;
+            bool shm_materialization_failed = task_shm_fell_back;
             std::optional<TargetData_t> inline_dds_target_data;
             bool inline_materialized_in_place = false;
             static const std::vector<shared_memory::PosixShmFrameLease> kEmptyShmLeases;
@@ -1541,7 +1785,24 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
             // deliver to all downstreams, if any delivery succeeds, the result is regarded as success
             for (size_t ds_idx = 0; ds_idx < m_downstreams.size(); ++ds_idx) {
+                if (!ds_deliver_enabled[ds_idx]) {
+                    continue;
+                }
                 auto &ds = m_downstreams[ds_idx];
+                if (ds.get_downstream_spec().get_passive_observer()) {
+                    // Re-verify O(1) readiness & window capacity right before per-downstream
+                    // SHM/DDS materialization in case an earlier sibling send elapsed time.
+                    if (!_is_passive_downstream_ready_and_available(
+                            ds_idx
+#if RDX_ENABLE_INTRA_PROCESS
+                            ,
+                            &resolved_endpoints[ds_idx]
+#endif
+                            )) {
+                        _increment_passive_dropped_count(ds_idx);
+                        continue;
+                    }
+                }
                 const bool ds_is_detach =
                     (ds.get_downstream_spec().get_frame_payload_policy() == FramePayloadPolicy::Detach);
 
@@ -1659,18 +1920,21 @@ class AsyncActionOutputPort : public IStartStopProtocol
                     } else {
                         if (!shm_materialization_attempted) {
                             shm_materialization_attempted = true;
-                            _hint_posix_shm_node_name();
-                            shm_target_data.emplace(target_data);
-                            const int mat_ret = posix_shm::materialize_goal_to_posix_shm(
-                                shm_target_data->get_goal(), shm_target_leases);
+                            const int mat_ret = _materialize_goal_to_posix_shm_with_backpressure(
+                                target_data,
+                                has_required_shm_keep && any_no_drop,
+                                shm_target_data,
+                                shm_target_leases);
                             if (mat_ret != 0) {
                                 shm_materialization_failed = true;
                                 shm_target_data.reset();
                                 shm_target_leases.clear();
-                                RDX_LOG_WARN(
-                                    m_node_logger, __func__, false,
-                                    "POSIX SHM materialization failed (ret={}); falling back to inline RosSerialized DDS payload",
-                                    mat_ret);
+                                if (!_is_aborting_or_shutting_down()) {
+                                    RDX_LOG_WARN(
+                                        m_node_logger, __func__, false,
+                                        "POSIX SHM materialization failed (ret={}); falling back to inline RosSerialized DDS payload",
+                                        mat_ret);
+                                }
                             }
                         }
                         if (!shm_materialization_failed && shm_target_data.has_value()) {
@@ -1783,6 +2047,20 @@ class AsyncActionOutputPort : public IStartStopProtocol
 #endif
     )
     {
+        if (ds.get_downstream_spec().get_passive_observer()) {
+            return _deliver_passive_downstream(
+                output_result, target_data, ds, request, ds_idx
+#if RDX_ENABLE_INTRA_PROCESS
+                ,
+                prebuilt_inproc_goal, prebound_inproc_leases
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+                ,
+                prebound_shm_leases, allow_shm_materialization
+#endif
+            );
+        }
+
         //! Set up retry strategy
         int64_t attempts = 0;
         int64_t consecutive_rejects = 0;
@@ -1820,12 +2098,16 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
         // In case of timeout, break out on abort/shutdown, co-located in-proc peer arrival,
         // or dead/restarting DDS server so the outer retry loop can re-resolve cleanly.
+        int64_t attempt_waited_us = 0;
+        int64_t last_timeout_warn_us = 0;
         SendTimeoutCallback_t timeout_callback =
-            [this
+            [this,
+             &ds,
+             &attempt_waited_us,
+             &last_timeout_warn_us
 #ifndef RDX_DISABLE_DEBUG
              ,
-             msg_uuid,
-             &ds
+             msg_uuid
 #endif
 #if RDX_ENABLE_INTRA_PROCESS
              ,
@@ -1836,8 +2118,8 @@ class AsyncActionOutputPort : public IStartStopProtocol
           TimeUnit_t time_waited,
           typename SyncActionSender_t::GoalHandleFuture_t &goal_handle_future) {
                 (void)goal;
-                (void)time_waited;
                 (void)goal_handle_future;
+                attempt_waited_us += std::chrono::duration_cast<std::chrono::microseconds>(time_waited).count();
                 if (_is_aborting_or_shutting_down()) {
                     RDX_INFO_DEV(m_node_logger, __func__,
                                  "[msg_uuid={}] Timeout after waiting for {} {} for downstream {}, port stopping or ros2 shutting down, do nothing",
@@ -1854,10 +2136,25 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 }
 #endif
                 if (!client.action_server_is_ready()) {
-                    RDX_INFO_DEV(m_node_logger, __func__,
-                                 "[msg_uuid={}] Timeout waiting for DDS response from downstream {}, DDS action server is not ready, treating as rejected to retry",
-                                 boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
+                    RDX_LOG_WARN(
+                        m_node_logger, __func__, false,
+                        "Timeout waiting for DDS send_goal response from downstream '{}' (action='{}', "
+                        "waited={}ms); DDS action server is not ready, treating as rejected to retry",
+                        ds.get_downstream_spec().get_name(),
+                        ds.get_downstream_spec().get_action_name(),
+                        attempt_waited_us / 1000);
                     return ActionAfterTimeout::TreatAsRejected;
+                }
+                if (attempt_waited_us >= 500'000 &&
+                    (last_timeout_warn_us == 0 || (attempt_waited_us - last_timeout_warn_us) >= 1'000'000)) {
+                    last_timeout_warn_us = attempt_waited_us;
+                    RDX_LOG_WARN(
+                        m_node_logger, __func__, false,
+                        "Still waiting for DDS send_goal ACK from downstream '{}' (action='{}', "
+                        "waited={}ms, server_ready=true); continuing wait",
+                        ds.get_downstream_spec().get_name(),
+                        ds.get_downstream_spec().get_action_name(),
+                        attempt_waited_us / 1000);
                 }
                 RDX_INFO_DEV(m_node_logger, __func__,
                              "[msg_uuid={}] Timeout after waiting for {} {} for downstream {}, do it again",
@@ -1870,6 +2167,8 @@ class AsyncActionOutputPort : public IStartStopProtocol
             if (_is_aborting_or_shutting_down()) {
                 return -1;
             }
+            attempt_waited_us = 0;
+            last_timeout_warn_us = 0;
 
 #ifndef RDX_DISABLE_DEBUG
             {
@@ -2059,18 +2358,19 @@ class AsyncActionOutputPort : public IStartStopProtocol
                     const bool has_shm_tokens = posix_shm::goal_has_posix_shm_tokens(send_target_ptr->get_goal());
 
                     if (has_inproc_tokens) {
-                        if (!rebound_target.has_value()) {
-                            rebound_target.emplace(*send_target_ptr);
-                        }
                         if (want_posix_shm) {
-                            _hint_posix_shm_node_name();
-                            const int mat_ret = posix_shm::materialize_goal_to_posix_shm(
-                                rebound_target->get_goal(), attempt_shm_leases);
-                            if (mat_ret != 0) {
-                                RDX_LOG_WARN(
-                                    m_node_logger, __func__, false,
-                                    "POSIX SHM materialization failed on DDS rebind (ret={}); falling back to inline RosSerialized",
-                                    mat_ret);
+                            std::optional<TargetData_t> shm_rebound_target;
+                            const int mat_ret = _materialize_goal_to_posix_shm_with_backpressure(
+                                *send_target_ptr, no_drop, shm_rebound_target, attempt_shm_leases);
+                            if (mat_ret == 0 && shm_rebound_target.has_value()) {
+                                rebound_target = std::move(shm_rebound_target);
+                            } else {
+                                if (!_is_aborting_or_shutting_down()) {
+                                    RDX_LOG_WARN(
+                                        m_node_logger, __func__, false,
+                                        "POSIX SHM materialization failed on DDS rebind (ret={}); falling back to inline RosSerialized",
+                                        mat_ret);
+                                }
                                 attempt_shm_leases.clear();
 #    if RDX_ENABLE_INTRA_PROCESS
                                 if (prebuilt_inproc_goal) {
@@ -2085,6 +2385,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
                                 posix_shm::materialize_goal_to_raw(rebound_target->get_goal());
                             }
                         } else {
+                            if (!rebound_target.has_value()) {
+                                rebound_target.emplace(*send_target_ptr);
+                            }
 #    if RDX_ENABLE_INTRA_PROCESS
                             inproc::materialize_goal_inproc_frames(rebound_target->get_goal());
 #    endif
@@ -2099,19 +2402,19 @@ class AsyncActionOutputPort : public IStartStopProtocol
                         send_target_ptr = &rebound_target.value();
                     } else if (want_posix_shm && !has_shm_tokens &&
                                _goal_has_inline_raw_image(send_target_ptr->get_goal())) {
-                        if (!rebound_target.has_value()) {
-                            rebound_target.emplace(*send_target_ptr);
-                        }
-                        _hint_posix_shm_node_name();
-                        const int mat_ret = posix_shm::materialize_goal_to_posix_shm(
-                            rebound_target->get_goal(), attempt_shm_leases);
-                        if (mat_ret == 0) {
+                        std::optional<TargetData_t> shm_rebound_target;
+                        const int mat_ret = _materialize_goal_to_posix_shm_with_backpressure(
+                            *send_target_ptr, no_drop, shm_rebound_target, attempt_shm_leases);
+                        if (mat_ret == 0 && shm_rebound_target.has_value()) {
+                            rebound_target = std::move(shm_rebound_target);
                             send_target_ptr = &rebound_target.value();
                         } else {
-                            RDX_LOG_WARN(
-                                m_node_logger, __func__, false,
-                                "POSIX SHM materialization failed before DDS send (ret={}); falling back to inline RosSerialized",
-                                mat_ret);
+                            if (!_is_aborting_or_shutting_down()) {
+                                RDX_LOG_WARN(
+                                    m_node_logger, __func__, false,
+                                    "POSIX SHM materialization failed before DDS send (ret={}); falling back to inline RosSerialized",
+                                    mat_ret);
+                            }
                             attempt_shm_leases.clear();
                             rebound_target.reset();
 #    if RDX_ENABLE_INTRA_PROCESS
@@ -2157,6 +2460,14 @@ class AsyncActionOutputPort : public IStartStopProtocol
             }
 
             if (result.accepted()) {
+                if (last_timeout_warn_us > 0) {
+                    RDX_LOG_WARN(
+                        m_node_logger, __func__, false,
+                        "Delayed DDS send_goal ACK arrived from downstream '{}' (action='{}', waited>={}ms)",
+                        ds.get_downstream_spec().get_name(),
+                        ds.get_downstream_spec().get_action_name(),
+                        attempt_waited_us / 1000);
+                }
                 result.result_future = entry_result_future;
                 if (entry && !entry->completed.load(std::memory_order_acquire)) {
                     std::lock_guard<std::mutex> lock(m_window_state->mutex);
@@ -2208,6 +2519,17 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 }
 #endif
             } else if (!result.goal_handle_future.valid()) {
+                if (result.response_code.has_value() &&
+                    *result.response_code == ActionDownstreamResponse::TIMEOUT &&
+                    (consecutive_rejects == 0 || (consecutive_rejects % 5) == 0)) {
+                    RDX_LOG_WARN(
+                        m_node_logger, __func__, false,
+                        "Downstream '{}' (action='{}') not ready before send_goal (attempt={}, no_drop={}); retrying",
+                        ds.get_downstream_spec().get_name(),
+                        ds.get_downstream_spec().get_action_name(),
+                        attempts + 1,
+                        no_drop ? "true" : "false");
+                }
                 RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Not sending frame to downstream {}, goal handle future is invalid",
                              boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
                 if (ds_idx.has_value()) {
@@ -2257,6 +2579,428 @@ class AsyncActionOutputPort : public IStartStopProtocol
         RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Failed to deliver frame to downstream {} after {} attempts",
                      boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name(), max_attempts);
         return -1;
+    }
+
+    //! Single-attempt, non-blocking delivery path for passive_observer downstreams (0 retries, 0 blocking waits)
+    int _deliver_passive_downstream(
+        SendResult_t *output_result,
+        TargetData_t &target_data,
+        const Downstream_t &ds,
+        const DeliveryRequest_t &request,
+        std::optional<size_t> ds_idx
+#if RDX_ENABLE_INTRA_PROCESS
+        ,
+        const std::shared_ptr<const typename ActionType_t::Goal> &prebuilt_inproc_goal,
+        const std::vector<inproc::InProcFrameLease> *prebound_inproc_leases
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+        ,
+        const std::vector<shared_memory::PosixShmFrameLease> *prebound_shm_leases,
+        bool allow_shm_materialization
+#endif
+    )
+    {
+        if (_is_aborting_or_shutting_down()) {
+            return -1;
+        }
+        ScopedPassiveDurationGuard passive_duration_guard{
+            ds_idx.has_value() ? this : nullptr,
+            "_deliver_passive_downstream",
+            ds_idx.value_or(0),
+            std::chrono::steady_clock::now()};
+
+#ifndef RDX_DISABLE_DEBUG
+#    if RDX_ENABLE_INTRA_PROCESS
+        const auto msg_uuid = prebuilt_inproc_goal
+                                  ? ActionDataTrait_t::get_uuid(*prebuilt_inproc_goal)
+                                  : target_data.get_source_data_uuid();
+#    else
+        const auto msg_uuid = target_data.get_source_data_uuid();
+#    endif
+#endif
+
+#if RDX_ENABLE_INTRA_PROCESS
+        std::shared_ptr<inproc::InProcActionEndpoint<ActionType_t>> inproc_ep;
+        if (ds_idx.has_value()) {
+            inproc_ep = _resolve_inproc_endpoint(*ds_idx);
+        }
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+        typename ActionClient_t::SharedPtr client = ds.get_action_client();
+        const bool dds_ready = (client != nullptr && client->action_server_is_ready());
+#    if RDX_ENABLE_INTRA_PROCESS
+        if (!inproc_ep && dds_ready && ds_idx.has_value()) {
+            inproc_ep = _resolve_inproc_endpoint(*ds_idx);
+        }
+#    endif
+#endif
+
+        const bool peer_ready =
+#if RDX_ENABLE_INTRA_PROCESS && RDX_ENABLE_INTER_PROCESS
+            (inproc_ep != nullptr) || dds_ready;
+#elif RDX_ENABLE_INTRA_PROCESS
+            (inproc_ep != nullptr);
+#elif RDX_ENABLE_INTER_PROCESS
+            dds_ready;
+#else
+            false;
+#endif
+        if (!peer_ready) {
+            if (ds_idx.has_value()) {
+                _increment_passive_dropped_count(*ds_idx);
+            }
+            return -1;
+        }
+
+        // Reserve a sliding-window slot non-blockingly (no_drop = false; zero waits)
+        std::shared_ptr<DownstreamWindowState> window;
+        std::shared_ptr<InFlightEntry> entry;
+        ResultFuture_t entry_result_future;
+        typename DeliveryRequest_t::SendGoalOptions_t wrapped_options = request.send_goal_options;
+        if (ds_idx.has_value() && *ds_idx < m_window_state->windows.size()) {
+            window = m_window_state->windows[*ds_idx];
+            entry = _acquire_window_slot(
+                *ds_idx, /*no_drop=*/false, request.send_goal_options.result_callback, entry_result_future);
+            if (!entry) {
+                if (!_is_aborting_or_shutting_down()) {
+                    _increment_passive_dropped_count(*ds_idx);
+                }
+                return -1;
+            }
+        }
+
+        _debug_publish_sending_to_downstream(nullptr, &target_data, ds, 1, 1);
+
+#if RDX_ENABLE_INTRA_PROCESS
+        if (inproc_ep != nullptr) {
+            if (entry) {
+                auto window_cb = m_window_state;
+                wrapped_options.result_callback =
+                    [window_cb, window, entry](const WrappedResult_t &wrapped_result) {
+                        AsyncActionOutputPort::_complete_in_flight_entry(
+                            window_cb, window, entry, &wrapped_result, true);
+                    };
+            }
+
+            std::shared_ptr<const typename ActionType_t::Goal> goal_ptr = prebuilt_inproc_goal;
+            if (!goal_ptr) {
+                goal_ptr = std::make_shared<typename ActionType_t::Goal>(target_data.get_goal());
+            }
+
+            std::vector<inproc::InProcFrameLease> fallback_leases;
+            const std::vector<inproc::InProcFrameLease> *leases_ptr = prebound_inproc_leases;
+            if (leases_ptr == nullptr) {
+                if (ds.get_downstream_spec().get_frame_payload_policy() != FramePayloadPolicy::Detach) {
+                    inproc::pin_goal_inproc_tokens(*goal_ptr, fallback_leases);
+                }
+                leases_ptr = &fallback_leases;
+            }
+
+#    if RDX_ENABLE_INTER_PROCESS
+            std::vector<shared_memory::PosixShmFrameLease> inproc_shm_leases;
+            if (ds.get_downstream_spec().get_frame_payload_policy() != FramePayloadPolicy::Detach &&
+                posix_shm::goal_has_posix_shm_tokens(*goal_ptr)) {
+                if (prebound_shm_leases != nullptr) {
+                    inproc_shm_leases = *prebound_shm_leases;
+                }
+                (void)_pin_missing_goal_shm_tokens(*goal_ptr, inproc_shm_leases);
+            }
+#    endif
+
+            if (entry && !entry->completed.load(std::memory_order_acquire)) {
+                const bool has_any_leases =
+                    !leases_ptr->empty()
+#    if RDX_ENABLE_INTER_PROCESS
+                    || !inproc_shm_leases.empty()
+#    endif
+                    ;
+                if (has_any_leases) {
+                    std::lock_guard<std::mutex> lock(m_window_state->mutex);
+                    if (!entry->completed.load(std::memory_order_acquire)) {
+                        entry->is_inproc = true;
+                        entry->frame_leases = *leases_ptr;
+#    if RDX_ENABLE_INTER_PROCESS
+                        entry->shm_leases = std::move(inproc_shm_leases);
+#    endif
+                    }
+                }
+            }
+
+            SendResult_t result;
+            std::weak_ptr<inproc::InProcGoalState<ActionType_t>> inproc_goal_state_weak;
+            try {
+                result = _send_inproc_to_downstream(
+                    inproc_ep, goal_ptr, ds, wrapped_options, *leases_ptr, &inproc_goal_state_weak);
+            } catch (const std::exception &ex) {
+                if (entry) {
+                    _complete_in_flight_entry(m_window_state, window, entry, nullptr, false);
+                }
+                if (ds_idx.has_value()) {
+                    _increment_passive_dropped_count(*ds_idx);
+                }
+                RDX_LOG_WARN(m_node_logger, __func__, false,
+                             "Passive in-process send to downstream '{}' threw: {}",
+                             ds.get_downstream_spec().get_name(), ex.what());
+                return -1;
+            } catch (...) {
+                if (entry) {
+                    _complete_in_flight_entry(m_window_state, window, entry, nullptr, false);
+                }
+                if (ds_idx.has_value()) {
+                    _increment_passive_dropped_count(*ds_idx);
+                }
+                return -1;
+            }
+
+            if (result.accepted()) {
+                result.result_future = entry_result_future;
+                if (entry && !entry->completed.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lock(m_window_state->mutex);
+                    if (!entry->completed.load(std::memory_order_acquire)) {
+                        entry->goal_id = result.get_goal_id();
+                        entry->is_inproc = true;
+                        entry->inproc_goal_state = inproc_goal_state_weak;
+                        entry->inproc_endpoint = inproc_ep;
+                    }
+                }
+                if (ds_idx.has_value()) {
+                    _increment_passive_dispatched_count(*ds_idx);
+                }
+                if (output_result != nullptr) {
+                    *output_result = result;
+                }
+                RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Passive InProc frame accepted by downstream {}",
+                             boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
+                _debug_publish_sent_to_downstream(nullptr, &target_data, ds, 1, 1);
+                return 0;
+            }
+
+            if (entry) {
+                _complete_in_flight_entry(m_window_state, window, entry, nullptr, false);
+            }
+            if (ds_idx.has_value()) {
+                _increment_passive_dropped_count(*ds_idx);
+            }
+            if (output_result != nullptr) {
+                *output_result = result;
+            }
+            RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Passive InProc frame rejected by downstream {}",
+                         boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
+            _debug_publish_failed_to_send_to_downstream(nullptr, &target_data, ds, 1, 1);
+            return -1;
+        }
+#endif // RDX_ENABLE_INTRA_PROCESS
+
+#if RDX_ENABLE_INTER_PROCESS
+        // Non-blocking inter-process DDS dispatch for passive observer: NEVER block waiting for ACCEPT ack.
+        const bool ds_is_detach =
+            (ds.get_downstream_spec().get_frame_payload_policy() == FramePayloadPolicy::Detach);
+        const bool want_posix_shm =
+            !ds_is_detach && allow_shm_materialization && _should_use_posix_shm_for_external(ds);
+
+        std::optional<TargetData_t> rebound_target;
+        std::vector<shared_memory::PosixShmFrameLease> attempt_shm_leases;
+        const TargetData_t *send_target_ptr = &target_data;
+
+#    if RDX_ENABLE_INTRA_PROCESS
+        if (prebuilt_inproc_goal) {
+            rebound_target.emplace(*prebuilt_inproc_goal);
+            send_target_ptr = &rebound_target.value();
+        }
+        const bool has_inproc_tokens = inproc::goal_has_inproc_tokens(send_target_ptr->get_goal());
+#    else
+        constexpr bool has_inproc_tokens = false;
+#    endif
+        const bool has_shm_tokens = posix_shm::goal_has_posix_shm_tokens(send_target_ptr->get_goal());
+
+        if (has_inproc_tokens) {
+            if (!rebound_target.has_value()) {
+                rebound_target.emplace(*send_target_ptr);
+            }
+            if (want_posix_shm) {
+                _hint_posix_shm_node_name();
+                const int mat_ret = posix_shm::materialize_goal_to_posix_shm(
+                    rebound_target->get_goal(), attempt_shm_leases);
+                if (mat_ret != 0) {
+                    RDX_LOG_WARN(
+                        m_node_logger, __func__, false,
+                        "Passive POSIX SHM materialization failed (ret={}); falling back to inline RosSerialized",
+                        mat_ret);
+                    attempt_shm_leases.clear();
+#    if RDX_ENABLE_INTRA_PROCESS
+                    if (prebuilt_inproc_goal) {
+                        rebound_target.emplace(*prebuilt_inproc_goal);
+                    } else {
+                        rebound_target.emplace(target_data);
+                    }
+                    inproc::materialize_goal_inproc_frames(rebound_target->get_goal());
+#    else
+                    rebound_target.emplace(target_data);
+#    endif
+                    posix_shm::materialize_goal_to_raw(rebound_target->get_goal());
+                }
+            } else {
+#    if RDX_ENABLE_INTRA_PROCESS
+                inproc::materialize_goal_inproc_frames(rebound_target->get_goal());
+#    endif
+                posix_shm::materialize_goal_to_raw(rebound_target->get_goal());
+            }
+            send_target_ptr = &rebound_target.value();
+        } else if (!_should_use_posix_shm_for_external(ds) && has_shm_tokens) {
+            if (!rebound_target.has_value()) {
+                rebound_target.emplace(*send_target_ptr);
+            }
+            posix_shm::materialize_goal_to_raw(rebound_target->get_goal());
+            send_target_ptr = &rebound_target.value();
+        } else if (want_posix_shm && !has_shm_tokens &&
+                   _goal_has_inline_raw_image(send_target_ptr->get_goal())) {
+            if (!rebound_target.has_value()) {
+                rebound_target.emplace(*send_target_ptr);
+            }
+            _hint_posix_shm_node_name();
+            const int mat_ret = posix_shm::materialize_goal_to_posix_shm(
+                rebound_target->get_goal(), attempt_shm_leases);
+            if (mat_ret == 0) {
+                send_target_ptr = &rebound_target.value();
+            } else {
+                RDX_LOG_WARN(
+                    m_node_logger, __func__, false,
+                    "Passive POSIX SHM materialization failed before DDS send (ret={}); falling back to inline RosSerialized",
+                    mat_ret);
+                attempt_shm_leases.clear();
+                rebound_target.reset();
+#    if RDX_ENABLE_INTRA_PROCESS
+                if (prebuilt_inproc_goal) {
+                    rebound_target.emplace(*prebuilt_inproc_goal);
+                    send_target_ptr = &rebound_target.value();
+                } else {
+                    send_target_ptr = &target_data;
+                }
+#    else
+                send_target_ptr = &target_data;
+#    endif
+            }
+        }
+
+        // Pin POSIX SHM leases onto InFlightEntry BEFORE async_send_goal() so leases remain live
+        // across goal_response_callback and result_callback, and release deterministically once on
+        // rejection, completion, watchdog expiry, send failure, or port stop.
+        if (!ds_is_detach && posix_shm::goal_has_posix_shm_tokens(send_target_ptr->get_goal())) {
+            if (send_target_ptr == &target_data && prebound_shm_leases != nullptr) {
+                attempt_shm_leases = *prebound_shm_leases;
+            }
+            (void)_pin_missing_goal_shm_tokens(send_target_ptr->get_goal(), attempt_shm_leases);
+            if (entry && !attempt_shm_leases.empty() && !entry->completed.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(m_window_state->mutex);
+                if (!entry->completed.load(std::memory_order_acquire)) {
+                    entry->shm_leases = std::move(attempt_shm_leases);
+                }
+            }
+        }
+
+        if (entry) {
+            auto send_state = std::make_shared<PassiveSendState>();
+            send_state->window_cb = m_window_state;
+            send_state->window = window;
+            send_state->entry = entry;
+            send_state->user_goal_response_callback = request.send_goal_options.goal_response_callback;
+
+            wrapped_options.goal_response_callback =
+                [send_state](const typename GoalHandle_t::SharedPtr &goal_handle) {
+                    GoalResponseCallback_t user_cb;
+                    {
+                        std::lock_guard<std::mutex> lock(send_state->callback_mutex);
+                        user_cb = std::move(send_state->user_goal_response_callback);
+                    }
+                    if (!goal_handle) {
+                        WrappedResult_t rejected_result;
+                        rejected_result.code = rclcpp_action::ResultCode::ABORTED;
+                        const bool claimed = AsyncActionOutputPort::_complete_in_flight_entry(
+                            send_state->window_cb, send_state->window, send_state->entry,
+                            &rejected_result, false);
+                        if (claimed && send_state->window) {
+                            send_state->window->passive_rejected_count.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else if (send_state->entry &&
+                               !send_state->entry->completed.load(std::memory_order_acquire)) {
+                        std::lock_guard<std::mutex> lock(send_state->window_cb->mutex);
+                        if (!send_state->entry->completed.load(std::memory_order_acquire)) {
+                            send_state->entry->goal_handle = goal_handle;
+                            send_state->entry->goal_id = goal_handle->get_goal_id();
+                        }
+                    }
+                    if (user_cb) {
+                        user_cb(goal_handle);
+                    }
+                };
+
+            wrapped_options.result_callback =
+                [send_state](const WrappedResult_t &wrapped_result) {
+                    AsyncActionOutputPort::_complete_in_flight_entry(
+                        send_state->window_cb, send_state->window, send_state->entry, &wrapped_result, true);
+                };
+        }
+
+        SendResult_t result;
+        try {
+            result = _send_passive_data_to_downstream(*send_target_ptr, ds, wrapped_options);
+        } catch (const std::exception &ex) {
+            if (entry) {
+                _complete_in_flight_entry(m_window_state, window, entry, nullptr, false);
+            }
+            if (ds_idx.has_value()) {
+                _increment_passive_dropped_count(*ds_idx);
+            }
+            RDX_LOG_WARN(m_node_logger, __func__, false,
+                         "Passive async DDS send to downstream '{}' threw: {}",
+                         ds.get_downstream_spec().get_name(), ex.what());
+            return -1;
+        } catch (...) {
+            if (entry) {
+                _complete_in_flight_entry(m_window_state, window, entry, nullptr, false);
+            }
+            if (ds_idx.has_value()) {
+                _increment_passive_dropped_count(*ds_idx);
+            }
+            return -1;
+        }
+
+        if (result.accepted()) {
+            result.result_future = entry_result_future;
+            if (ds_idx.has_value()) {
+                _increment_passive_dispatched_count(*ds_idx);
+            }
+            if (output_result != nullptr) {
+                *output_result = result;
+            }
+            RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Passive DDS frame dispatched asynchronously to downstream {}",
+                         boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
+            _debug_publish_sent_to_downstream(nullptr, &target_data, ds, 1, 1);
+            return 0;
+        }
+
+        if (entry) {
+            _complete_in_flight_entry(m_window_state, window, entry, nullptr, false);
+        }
+        if (ds_idx.has_value()) {
+            _increment_passive_dropped_count(*ds_idx);
+        }
+        if (output_result != nullptr) {
+            *output_result = result;
+        }
+        RDX_INFO_DEV(m_node_logger, __func__, "[msg_uuid={}] Passive DDS frame not dispatched to downstream {}",
+                     boost::uuids::to_string(msg_uuid), ds.get_downstream_spec().get_name());
+        _debug_publish_failed_to_send_to_downstream(nullptr, &target_data, ds, 1, 1);
+        return -1;
+#else
+        if (entry) {
+            _complete_in_flight_entry(m_window_state, window, entry, nullptr, false);
+        }
+        if (ds_idx.has_value()) {
+            _increment_passive_dropped_count(*ds_idx);
+        }
+        return -1;
+#endif
     }
 
 #if RDX_ENABLE_INTRA_PROCESS
@@ -2397,6 +3141,44 @@ class AsyncActionOutputPort : public IStartStopProtocol
         return result;
 #endif
     }
+
+#if RDX_ENABLE_INTER_PROCESS
+    //! Dispatch a single passive-observer goal over ROS 2 DDS via non-blocking async_send_goal()
+    virtual SendResult_t _send_passive_data_to_downstream(
+        const TargetData_t &target_data,
+        const Downstream_t &ds,
+        const typename DeliveryRequest_t::SendGoalOptions_t &send_goal_options)
+    {
+        SendResult_t result;
+        auto client = ds.get_action_client();
+        if (client == nullptr || !client->action_server_is_ready()) {
+            result.response_code = ActionDownstreamResponse::REJECTED;
+            return result;
+        }
+
+        const auto &goal = target_data.get_goal();
+#    ifdef RDX_ENABLE_PERF_PROFILE
+        RDX_PERF_NODE_SCOPE(_perf_node_name());
+        const auto &_rdx_ds_name = ds.get_downstream_spec().get_name();
+        const auto _rdx_msg_uuid = ::redoxi_works::perf::to_uuid_array(target_data.get_source_data_uuid());
+        const auto _rdx_task_id = ::redoxi_works::perf::to_uuid_array(
+            target_data.get_source_task_metadata().source_task_id);
+        const int64_t _rdx_frame_num = ::redoxi_works::perf_detail::extract_goal_frame_num(goal);
+        const int64_t _rdx_approx_bytes = ::redoxi_works::perf_detail::extract_goal_approx_bytes(goal);
+        ::redoxi_works::perf::PerfProfiler::record_event_with_meta(
+            "out_send_goal_call", _rdx_ds_name.c_str(), ::redoxi_works::perf::PerfProfiler::now_ns(), 0,
+            _rdx_msg_uuid, _rdx_task_id, _rdx_frame_num, {}, _rdx_approx_bytes);
+#    endif
+
+        result.goal_handle_future = client->async_send_goal(goal, send_goal_options);
+        if (result.goal_handle_future.valid()) {
+            result.response_code = ActionDownstreamResponse::ACCEPTED;
+        } else {
+            result.response_code = ActionDownstreamResponse::REJECTED;
+        }
+        return result;
+    }
+#endif
 
     //! Ping the downstream node
     //! @return true if success, otherwise false
@@ -2579,7 +3361,12 @@ class AsyncActionOutputPort : public IStartStopProtocol
             auto win = std::make_shared<DownstreamWindowState>();
             win->max_in_flight = limit;
             win->watchdog_timeout = spec.get_in_flight_watchdog_timeout();
+            win->passive_observer = spec.get_passive_observer();
             win->in_flight = 0;
+            win->atomic_in_flight.store(0, std::memory_order_release);
+            win->passive_dropped_count.store(0, std::memory_order_release);
+            win->passive_dispatched_count.store(0, std::memory_order_release);
+            win->passive_rejected_count.store(0, std::memory_order_release);
             m_window_state->windows.push_back(std::move(win));
         }
         m_window_state->stopping.store(false, std::memory_order_release);
@@ -2699,11 +3486,22 @@ class AsyncActionOutputPort : public IStartStopProtocol
         return std::nullopt;
     }
 
-    //! Resolve the effective drop strategy for a downstream given an optional request-level policy
+  protected:
+    /**
+     * @brief Resolve the effective drop strategy for a downstream given an optional request-level policy.
+     * @details Passive observers ALWAYS resolve to DropStrategy::DropAsNeeded and are never escalated
+     *          to DropStrategy::NoDrop by request-level policies or Flush/Terminate make_reliable().
+     * @param ds Target downstream instance.
+     * @param prefer_delivery_policy Optional request-level delivery policy override.
+     * @return Effective DropStrategy governing delivery to this downstream.
+     */
     static DropStrategy _resolve_effective_drop_strategy(
         const Downstream_t &ds,
         const DeliveryPolicy_t *prefer_delivery_policy)
     {
+        if (ds.get_downstream_spec().get_passive_observer()) {
+            return DropStrategy::DropAsNeeded;
+        }
         if (prefer_delivery_policy != nullptr &&
             prefer_delivery_policy->get_drop_strategy() != DropStrategy::DontCare) {
             return prefer_delivery_policy->get_drop_strategy();
@@ -2711,22 +3509,46 @@ class AsyncActionOutputPort : public IStartStopProtocol
         return ds.get_downstream_spec().get_delivery_policy().get_drop_strategy();
     }
 
-    //! Check local precondition readiness while holding m_window_state->mutex
-    bool _is_precondition_met_locked(DeliveryPrecondition precondition) const
+    /**
+     * @brief Check local delivery precondition non-blockingly across required downstreams.
+     * @details Evaluates only required (!passive_observer) downstreams whenever at least one
+     *          required downstream is configured. If all configured downstreams are passive
+     *          observers, returns true to allow non-blocking best-effort progression.
+     * @param precondition Precondition mode to evaluate.
+     * @return True if satisfied, false otherwise.
+     */
+    bool _check_delivery_precondition(DeliveryPrecondition precondition) const
     {
-        if (m_window_state->windows.empty()) {
+        std::lock_guard<std::mutex> lock(m_window_state->mutex);
+        return _is_precondition_met_locked(precondition);
+    }
+
+  private:
+
+    //! Check local precondition readiness across specified downstream indices while holding m_window_state->mutex
+    bool _is_precondition_met_locked(DeliveryPrecondition precondition,
+                                     const std::vector<size_t> &indices) const
+    {
+        if (indices.empty()) {
             return false;
         }
         if (precondition == DeliveryPrecondition::AnyDownstreamReady) {
-            for (const auto &window : m_window_state->windows) {
-                if (window && window->in_flight < window->max_in_flight) {
-                    return true;
+            for (size_t ds_idx : indices) {
+                if (ds_idx < m_window_state->windows.size()) {
+                    const auto &window = m_window_state->windows[ds_idx];
+                    if (window && window->in_flight < window->max_in_flight) {
+                        return true;
+                    }
                 }
             }
             return false;
         }
         if (precondition == DeliveryPrecondition::AllDownstreamsReady) {
-            for (const auto &window : m_window_state->windows) {
+            for (size_t ds_idx : indices) {
+                if (ds_idx >= m_window_state->windows.size()) {
+                    return false;
+                }
+                const auto &window = m_window_state->windows[ds_idx];
                 if (!window || window->in_flight >= window->max_in_flight) {
                     return false;
                 }
@@ -2734,6 +3556,138 @@ class AsyncActionOutputPort : public IStartStopProtocol
             return true;
         }
         return true;
+    }
+
+    //! Check local precondition readiness across required downstreams (or best-effort when all passive)
+    //! while holding m_window_state->mutex
+    bool _is_precondition_met_locked(DeliveryPrecondition precondition) const
+    {
+        if (m_window_state->windows.empty()) {
+            return false;
+        }
+        bool has_required = false;
+        for (const auto &window : m_window_state->windows) {
+            if (window && !window->passive_observer) {
+                has_required = true;
+                break;
+            }
+        }
+        if (!has_required) {
+            // All configured downstreams are passive observers: allow non-blocking best-effort progression
+            return true;
+        }
+        if (precondition == DeliveryPrecondition::AnyDownstreamReady) {
+            for (const auto &window : m_window_state->windows) {
+                if (window && !window->passive_observer && window->in_flight < window->max_in_flight) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (precondition == DeliveryPrecondition::AllDownstreamsReady) {
+            for (const auto &window : m_window_state->windows) {
+                if (window && !window->passive_observer && window->in_flight >= window->max_in_flight) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return true;
+    }
+
+    //! Increment the passive-observer dropped counter for ds_idx if valid
+    void _increment_passive_dropped_count(size_t ds_idx) noexcept
+    {
+        if (ds_idx < m_window_state->windows.size() && m_window_state->windows[ds_idx]) {
+            m_window_state->windows[ds_idx]->passive_dropped_count.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    //! Increment the passive-observer dispatched counter for ds_idx if valid
+    void _increment_passive_dispatched_count(size_t ds_idx) noexcept
+    {
+        if (ds_idx < m_window_state->windows.size() && m_window_state->windows[ds_idx]) {
+            m_window_state->windows[ds_idx]->passive_dispatched_count.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    //! O(1) pre-materialization readiness and sliding-window capacity check for a passive observer downstream.
+    //! Sweeps expired watchdog slots if any in-flight entries exist, checks peer liveness across compiled
+    //! transports without blocking, and confirms in_flight < max_in_flight.
+    bool _is_passive_downstream_ready_and_available(
+        size_t ds_idx
+#if RDX_ENABLE_INTRA_PROCESS
+        ,
+        std::shared_ptr<inproc::InProcActionEndpoint<ActionType_t>> *out_inproc_ep
+#endif
+    )
+    {
+        if (ds_idx >= m_downstreams.size() || ds_idx >= m_window_state->windows.size()) {
+            return false;
+        }
+        ScopedPassiveDurationGuard passive_duration_guard{
+            this,
+            "_is_passive_downstream_ready_and_available",
+            ds_idx,
+            std::chrono::steady_clock::now()};
+        const auto &window = m_window_state->windows[ds_idx];
+        if (!window) {
+            return false;
+        }
+
+        // 1. O(1) staleness check on the oldest active entry so crashed passive peers reclaim
+        //    in-flight slots and pinned SHM leases even while offline.
+        if (window->atomic_in_flight.load(std::memory_order_acquire) > 0 &&
+            window->watchdog_timeout > TimeUnit_t::zero()) {
+            bool has_expired = false;
+            {
+                std::lock_guard<std::mutex> lock(m_window_state->mutex);
+                const auto now = std::chrono::steady_clock::now();
+                for (const auto &existing : window->active_entries) {
+                    if (existing && !existing->completed.load(std::memory_order_acquire)) {
+                        if ((now - existing->sent_at) >= window->watchdog_timeout) {
+                            has_expired = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (has_expired) {
+                (void)_reclaim_expired_entries_for_indices(std::vector<size_t>{ds_idx}, false);
+            }
+        }
+
+        // 2. Non-blocking peer readiness check across enabled transports.
+        bool peer_ready = false;
+#if RDX_ENABLE_INTRA_PROCESS
+        auto ep = _resolve_inproc_endpoint(ds_idx);
+        if (ep != nullptr) {
+            peer_ready = true;
+        }
+#endif
+#if RDX_ENABLE_INTER_PROCESS
+        if (!peer_ready) {
+            auto client = m_downstreams[ds_idx].get_action_client();
+            if (client != nullptr && client->action_server_is_ready()) {
+#    if RDX_ENABLE_INTRA_PROCESS
+                // Prefer co-located in-proc endpoint if it registered concurrently with DDS readiness.
+                ep = _resolve_inproc_endpoint(ds_idx);
+#    endif
+                peer_ready = true;
+            }
+        }
+#endif
+#if RDX_ENABLE_INTRA_PROCESS
+        if (out_inproc_ep != nullptr) {
+            *out_inproc_ep = std::move(ep);
+        }
+#endif
+        if (!peer_ready) {
+            return false;
+        }
+
+        // 3. O(1) window capacity check (expired slots were already swept in step 1).
+        return window->atomic_in_flight.load(std::memory_order_acquire) < window->max_in_flight;
     }
 
     //! Compute next watchdog wake slice (<= 50 ms) across saturated downstreams while holding m_window_state->mutex
@@ -2819,6 +3773,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
             std::lock_guard<std::mutex> lock(window_cb->mutex);
             if (window->in_flight > 0) {
                 --window->in_flight;
+                window->atomic_in_flight.store(window->in_flight, std::memory_order_release);
             }
             auto &entries = window->active_entries;
             entries.erase(
@@ -2914,7 +3869,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
             std::vector<inproc::InProcFrameLease> frame_leases;
 #endif
 #if RDX_ENABLE_INTER_PROCESS
-            std::vector<shared_memory::PosixShmFrameLease> shm_leases;
+            ScopedShmLeaseRelease shm_leases_guard{m_window_state, {}};
 #endif
             (void)_claim_and_release_in_flight_entry(
                 m_window_state, window, entry, nullptr, nullptr, &goal_handle
@@ -2924,10 +3879,10 @@ class AsyncActionOutputPort : public IStartStopProtocol
 #endif
 #if RDX_ENABLE_INTER_PROCESS
                 ,
-                &shm_leases
+                &shm_leases_guard.leases
 #endif
             );
-            // goal_handle, frame_leases, shm_leases, and moved-out user_result_callback drop here outside mutex.
+            // goal_handle, frame_leases, shm_leases_guard, and moved-out user_result_callback drop here outside mutex.
         }
     }
 
@@ -2946,12 +3901,12 @@ class AsyncActionOutputPort : public IStartStopProtocol
             result_ptr = &result_copy;
         }
 
+#if RDX_ENABLE_INTER_PROCESS
+        ScopedShmLeaseRelease shm_leases_guard{window_cb, {}};
+#endif
         ResultCallback_t user_cb;
 #if RDX_ENABLE_INTRA_PROCESS
         std::vector<inproc::InProcFrameLease> leases_to_release;
-#endif
-#if RDX_ENABLE_INTER_PROCESS
-        std::vector<shared_memory::PosixShmFrameLease> shm_leases_to_release;
 #endif
         const bool claimed = _claim_and_release_in_flight_entry(
             window_cb, window, entry, result_ptr,
@@ -2963,7 +3918,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
 #endif
 #if RDX_ENABLE_INTER_PROCESS
             ,
-            &shm_leases_to_release
+            &shm_leases_guard.leases
 #endif
         );
         if (!claimed) {
@@ -2972,7 +3927,8 @@ class AsyncActionOutputPort : public IStartStopProtocol
         if (invoke_user_callback && user_cb && result_ptr != nullptr) {
             user_cb(*result_ptr);
         }
-        // leases_to_release and shm_leases_to_release drop here after user_cb finishes.
+        // leases_to_release and shm_leases_guard drop here after user_cb finishes,
+        // releasing POSIX SHM leases first and waking any SHM backpressure waiters immediately.
         return true;
     }
 
@@ -3043,6 +3999,9 @@ class AsyncActionOutputPort : public IStartStopProtocol
             WrappedResult_t aborted_result;
             aborted_result.code = rclcpp_action::ResultCode::ABORTED;
 
+#if RDX_ENABLE_INTER_PROCESS
+            ScopedShmLeaseRelease shm_leases_guard{m_window_state, {}};
+#endif
             ResultCallback_t user_cb;
             typename GoalHandle_t::SharedPtr goal_handle;
 #if RDX_ENABLE_INTRA_PROCESS
@@ -3050,9 +4009,6 @@ class AsyncActionOutputPort : public IStartStopProtocol
             std::weak_ptr<inproc::InProcGoalState<ActionType_t>> inproc_goal_state;
             std::weak_ptr<inproc::InProcActionEndpoint<ActionType_t>> inproc_endpoint;
             std::vector<inproc::InProcFrameLease> leases_to_release;
-#endif
-#if RDX_ENABLE_INTER_PROCESS
-            std::vector<shared_memory::PosixShmFrameLease> shm_leases_to_release;
 #endif
             const bool claimed = _claim_and_release_in_flight_entry(
                 m_window_state, c.window, c.entry, &aborted_result, &user_cb, &goal_handle
@@ -3062,7 +4018,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
 #endif
 #if RDX_ENABLE_INTER_PROCESS
                 ,
-                &shm_leases_to_release
+                &shm_leases_guard.leases
 #endif
             );
             if (!claimed) {
@@ -3116,18 +4072,19 @@ class AsyncActionOutputPort : public IStartStopProtocol
         return reclaimed;
     }
 
-    //! Evaluate or wait on a local sliding-window precondition across all downstreams (zero Ping RPCs)
-    bool _wait_or_check_precondition(DeliveryPrecondition precondition, bool should_wait)
+    //! Evaluate or wait on a local sliding-window precondition across specified downstream indices (zero Ping RPCs)
+    bool _wait_or_check_precondition(DeliveryPrecondition precondition,
+                                     bool should_wait,
+                                     const std::vector<size_t> &indices)
     {
-        if (m_downstreams.empty()) {
+        if (indices.empty()) {
             return false;
         }
 
-        std::vector<size_t> all_indices;
-        all_indices.reserve(m_downstreams.size());
-        for (size_t i = 0; i < m_downstreams.size(); ++i) {
-            all_indices.push_back(i);
-        }
+        bool waiting = false;
+        bool warned = false;
+        std::chrono::steady_clock::time_point wait_start{};
+        std::chrono::steady_clock::time_point last_warn{};
 
         while (true) {
             if (_is_aborting_or_shutting_down()) {
@@ -3135,45 +4092,131 @@ class AsyncActionOutputPort : public IStartStopProtocol
             }
 
             bool need_watchdog_check = false;
+            bool satisfied = false;
+            bool emit_stall_warn = false;
+            int64_t stall_elapsed_ms = 0;
+            size_t stalled_ds_idx = indices.front();
+            size_t stalled_in_flight = 0;
+            size_t stalled_max_in_flight = 0;
+            int64_t stalled_oldest_ms = 0;
             {
                 std::unique_lock<std::mutex> lock(m_window_state->mutex);
-                if (_is_precondition_met_locked(precondition)) {
-                    return true;
-                }
-
-                if (!should_wait) {
-                    if (_compute_watchdog_wait_slice_locked(all_indices) == std::chrono::milliseconds::zero()) {
+                if (_is_precondition_met_locked(precondition, indices)) {
+                    satisfied = true;
+                } else if (!should_wait) {
+                    if (_compute_watchdog_wait_slice_locked(indices) == std::chrono::milliseconds::zero()) {
                         need_watchdog_check = true;
                     } else {
                         return false;
                     }
                 } else {
-                    const auto wait_slice = _compute_watchdog_wait_slice_locked(all_indices);
+                    const auto wait_slice = _compute_watchdog_wait_slice_locked(indices);
                     if (wait_slice == std::chrono::milliseconds::zero()) {
                         need_watchdog_check = true;
                     } else {
+                        if (!waiting) {
+                            waiting = true;
+                            wait_start = std::chrono::steady_clock::now();
+                        }
                         m_window_state->cv.wait_for(lock, wait_slice, [&]() {
-                            return _is_precondition_met_locked(precondition) ||
+                            return _is_precondition_met_locked(precondition, indices) ||
                                    _is_aborting_or_shutting_down();
                         });
-                        if (_is_precondition_met_locked(precondition)) {
-                            return true;
-                        }
-                        if (_is_aborting_or_shutting_down()) {
+                        if (_is_precondition_met_locked(precondition, indices)) {
+                            satisfied = true;
+                        } else if (_is_aborting_or_shutting_down()) {
                             return false;
+                        } else {
+                            need_watchdog_check = true;
+                            const auto now = std::chrono::steady_clock::now();
+                            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - wait_start);
+                            if (elapsed >= kWindowBackpressureWarnThreshold &&
+                                (!warned || (now - last_warn) >= kWindowBackpressureWarnInterval)) {
+                                emit_stall_warn = true;
+                                warned = true;
+                                last_warn = now;
+                                stall_elapsed_ms = elapsed.count();
+                                for (size_t idx : indices) {
+                                    if (idx < m_window_state->windows.size() && m_window_state->windows[idx] &&
+                                        m_window_state->windows[idx]->in_flight >= m_window_state->windows[idx]->max_in_flight) {
+                                        const auto &w = m_window_state->windows[idx];
+                                        stalled_ds_idx = idx;
+                                        stalled_in_flight = w->in_flight;
+                                        stalled_max_in_flight = w->max_in_flight;
+                                        for (const auto &e : w->active_entries) {
+                                            if (e && !e->completed.load(std::memory_order_acquire)) {
+                                                stalled_oldest_ms =
+                                                    std::chrono::duration_cast<std::chrono::milliseconds>(now - e->sent_at).count();
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                        need_watchdog_check = true;
                     }
                 }
             }
 
+            if (satisfied) {
+                if (warned) {
+                    const auto resolved_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::steady_clock::now() - wait_start)
+                                                 .count();
+                    std::string ds_name = stalled_ds_idx < m_downstreams.size()
+                                              ? m_downstreams[stalled_ds_idx].get_downstream_spec().get_name()
+                                              : std::string{};
+                    RDX_LOG_WARN(
+                        m_node_logger, __func__, false,
+                        "Precondition wait on required downstream '{}' resolved after {}ms",
+                        ds_name, resolved_ms);
+                }
+                return true;
+            }
+
+            if (emit_stall_warn) {
+                std::string ds_name;
+                std::string action_name;
+                if (stalled_ds_idx < m_downstreams.size()) {
+                    ds_name = m_downstreams[stalled_ds_idx].get_downstream_spec().get_name();
+                    action_name = m_downstreams[stalled_ds_idx].get_downstream_spec().get_action_name();
+                }
+                RDX_LOG_WARN(
+                    m_node_logger, __func__, false,
+                    "Precondition wait stalled {}ms on required downstream '{}' (action='{}', "
+                    "in_flight={}/{}, oldest_in_flight={}ms)",
+                    stall_elapsed_ms, ds_name, action_name,
+                    stalled_in_flight, stalled_max_in_flight, stalled_oldest_ms);
+            }
+
             if (need_watchdog_check) {
-                const size_t reclaimed = _reclaim_expired_entries_for_indices(all_indices, false);
+                const size_t reclaimed = _reclaim_expired_entries_for_indices(indices, false);
                 if (!should_wait && reclaimed == 0) {
                     return false;
                 }
             }
         }
+    }
+
+    //! Evaluate or wait on a local sliding-window precondition across required downstreams (zero Ping RPCs)
+    bool _wait_or_check_precondition(DeliveryPrecondition precondition, bool should_wait)
+    {
+        if (m_downstreams.empty()) {
+            return false;
+        }
+        std::vector<size_t> required_indices;
+        required_indices.reserve(m_downstreams.size());
+        for (size_t i = 0; i < m_downstreams.size(); ++i) {
+            if (!m_downstreams[i].get_downstream_spec().get_passive_observer()) {
+                required_indices.push_back(i);
+            }
+        }
+        if (required_indices.empty()) {
+            // All downstreams are passive observers: allow best-effort progression without blocking
+            return !_is_aborting_or_shutting_down();
+        }
+        return _wait_or_check_precondition(precondition, should_wait, required_indices);
     }
 
     //! Acquire a sliding-window slot for ds_idx (waits if no_drop, drops locally if !no_drop)
@@ -3190,6 +4233,10 @@ class AsyncActionOutputPort : public IStartStopProtocol
         const std::vector<size_t> single_idx{ds_idx};
 
         bool swept_non_saturated = false;
+        bool waiting = false;
+        bool warned = false;
+        std::chrono::steady_clock::time_point wait_start{};
+        std::chrono::steady_clock::time_point last_warn{};
         while (true) {
             if (_is_aborting_or_shutting_down()) {
                 return nullptr;
@@ -3197,6 +4244,12 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
             bool need_watchdog_check = false;
             bool check_saturated_only = true;
+            std::shared_ptr<InFlightEntry> acquired_entry;
+            bool emit_stall_warn = false;
+            int64_t stall_elapsed_ms = 0;
+            size_t stalled_in_flight = 0;
+            size_t stalled_max_in_flight = 0;
+            int64_t stalled_oldest_ms = 0;
             {
                 std::unique_lock<std::mutex> lock(m_window_state->mutex);
                 if (window->in_flight < window->max_in_flight) {
@@ -3218,15 +4271,15 @@ class AsyncActionOutputPort : public IStartStopProtocol
                     }
 
                     if (!need_watchdog_check) {
-                        auto entry = std::make_shared<InFlightEntry>();
-                        entry->entry_id = m_next_in_flight_entry_id.fetch_add(1, std::memory_order_relaxed);
-                        entry->sent_at = std::chrono::steady_clock::now();
-                        entry->result_promise = std::make_shared<ResultPromise_t>();
-                        entry->user_result_callback = user_result_callback;
-                        out_result_future = entry->result_promise->get_future().share();
+                        acquired_entry = std::make_shared<InFlightEntry>();
+                        acquired_entry->entry_id = m_next_in_flight_entry_id.fetch_add(1, std::memory_order_relaxed);
+                        acquired_entry->sent_at = std::chrono::steady_clock::now();
+                        acquired_entry->result_promise = std::make_shared<ResultPromise_t>();
+                        acquired_entry->user_result_callback = user_result_callback;
+                        out_result_future = acquired_entry->result_promise->get_future().share();
                         ++window->in_flight;
-                        window->active_entries.push_back(entry);
-                        return entry;
+                        window->atomic_in_flight.store(window->in_flight, std::memory_order_release);
+                        window->active_entries.push_back(acquired_entry);
                     }
                 } else if (!no_drop) {
                     if (window->watchdog_timeout > TimeUnit_t::zero() &&
@@ -3240,15 +4293,68 @@ class AsyncActionOutputPort : public IStartStopProtocol
                     if (wait_slice == std::chrono::milliseconds::zero()) {
                         need_watchdog_check = true;
                     } else {
+                        if (!waiting) {
+                            waiting = true;
+                            wait_start = std::chrono::steady_clock::now();
+                        }
                         m_window_state->cv.wait_for(lock, wait_slice, [&]() {
                             return window->in_flight < window->max_in_flight ||
                                    _is_aborting_or_shutting_down();
                         });
                         if (window->in_flight >= window->max_in_flight && !_is_aborting_or_shutting_down()) {
                             need_watchdog_check = (window->watchdog_timeout > TimeUnit_t::zero());
+                            const auto now = std::chrono::steady_clock::now();
+                            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - wait_start);
+                            if (elapsed >= kWindowBackpressureWarnThreshold &&
+                                (!warned || (now - last_warn) >= kWindowBackpressureWarnInterval)) {
+                                emit_stall_warn = true;
+                                warned = true;
+                                last_warn = now;
+                                stall_elapsed_ms = elapsed.count();
+                                stalled_in_flight = window->in_flight;
+                                stalled_max_in_flight = window->max_in_flight;
+                                for (const auto &e : window->active_entries) {
+                                    if (e && !e->completed.load(std::memory_order_acquire)) {
+                                        stalled_oldest_ms =
+                                            std::chrono::duration_cast<std::chrono::milliseconds>(now - e->sent_at).count();
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+            }
+
+            if (acquired_entry) {
+                if (warned) {
+                    const auto resolved_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 std::chrono::steady_clock::now() - wait_start)
+                                                 .count();
+                    std::string ds_name = ds_idx < m_downstreams.size()
+                                              ? m_downstreams[ds_idx].get_downstream_spec().get_name()
+                                              : std::string{};
+                    RDX_LOG_WARN(
+                        m_node_logger, __func__, false,
+                        "Window slot wait on downstream '{}' resolved after {}ms",
+                        ds_name, resolved_ms);
+                }
+                return acquired_entry;
+            }
+
+            if (emit_stall_warn) {
+                std::string ds_name;
+                std::string action_name;
+                if (ds_idx < m_downstreams.size()) {
+                    ds_name = m_downstreams[ds_idx].get_downstream_spec().get_name();
+                    action_name = m_downstreams[ds_idx].get_downstream_spec().get_action_name();
+                }
+                RDX_LOG_WARN(
+                    m_node_logger, __func__, false,
+                    "Window slot wait stalled {}ms on downstream '{}' (action='{}', "
+                    "in_flight={}/{}, oldest_in_flight={}ms)",
+                    stall_elapsed_ms, ds_name, action_name,
+                    stalled_in_flight, stalled_max_in_flight, stalled_oldest_ms);
             }
 
             if (need_watchdog_check) {
@@ -3585,6 +4691,234 @@ class AsyncActionOutputPort : public IStartStopProtocol
         }
         (void)goal;
         return false;
+    }
+
+    //! Bounded backpressure wait budget when POSIX SHM slab slots are transiently saturated on
+    //! required NoDrop downstreams before falling back cleanly to inline RosSerialized DDS transport.
+    inline static constexpr std::chrono::milliseconds kPosixShmSlabBackpressureTimeout{2000};
+    inline static constexpr std::chrono::milliseconds kPosixShmSlabBackpressurePollSlice{2};
+    inline static constexpr std::chrono::milliseconds kPosixShmSlabBackpressureWarnThreshold{100};
+    inline static constexpr std::chrono::milliseconds kPosixShmSlabBackpressureWarnInterval{500};
+
+    //! Build TargetData under PosixShmLeaseScope with interruptible backpressure retry on
+    //! RDX_SHM_ERR_SLAB_FULL when serving required NoDrop downstreams, falling back cleanly
+    //! to inline RosSerialized if the slab remains saturated past the wait budget.
+    int _create_posix_shm_target_data_with_backpressure(
+        TargetData_t &target_data,
+        const DeliveryRequest_t &request,
+        bool wait_on_slab_full,
+        std::vector<shared_memory::PosixShmFrameLease> &out_shm_leases,
+        bool *out_fell_back_to_inline)
+    {
+        if (out_fell_back_to_inline != nullptr) {
+            *out_fell_back_to_inline = false;
+        }
+        _hint_posix_shm_node_name();
+        bool waiting = false;
+        bool warned = false;
+        size_t retry_count = 0;
+        std::chrono::steady_clock::time_point wait_start{};
+        std::chrono::steady_clock::time_point deadline{};
+        std::chrono::steady_clock::time_point last_warn{};
+
+        while (true) {
+            if (_is_aborting_or_shutting_down()) {
+                return -1;
+            }
+            target_data = TargetData_t{};
+            out_shm_leases.clear();
+
+            const uint64_t epoch_before =
+                m_window_state->shm_release_epoch.load(std::memory_order_acquire);
+            const bool use_fail_on_full =
+                wait_on_slab_full && (!waiting || std::chrono::steady_clock::now() < deadline);
+            posix_shm::PosixShmLeaseScope shm_scope(use_fail_on_full);
+            const int ret = _create_target_data_with_policy(
+                target_data, request, FramePayloadPolicy::Keep);
+
+            if (ret == 0) {
+                out_shm_leases = shm_scope.take_leases();
+                // Pin any pre-existing "posix_shm" tokens copied directly via struct-copy specs
+                // (e.g., DocumentOutputSpec and GetTrackTargetsOutputSpec) without re-acquiring
+                // slots already owned by shm_scope.
+                (void)_pin_missing_goal_shm_tokens(target_data.get_goal(), out_shm_leases);
+                if (out_fell_back_to_inline != nullptr) {
+                    *out_fell_back_to_inline = shm_scope.did_fallback_to_inline();
+                }
+                if (warned) {
+                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - wait_start)
+                                                .count();
+                    RDX_LOG_WARN(
+                        m_node_logger, __func__, false,
+                        "POSIX SHM slab backpressure resolved after {}ms (retries={}, fell_back_to_inline={})",
+                        elapsed_ms, retry_count,
+                        shm_scope.did_fallback_to_inline() ? "true" : "false");
+                }
+                return 0;
+            }
+
+            // Release any partial leases acquired before failure
+            shm_scope.clear();
+            target_data = TargetData_t{};
+
+            if (ret == RDX_SHM_ERR_SLAB_FULL && use_fail_on_full) {
+                // Reclaim any expired watchdog slots on this port that may be pinning SHM leases.
+                (void)check_in_flight_watchdogs(false);
+                if (_is_aborting_or_shutting_down()) {
+                    return -1;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (!waiting) {
+                    waiting = true;
+                    wait_start = now;
+                    deadline = now + kPosixShmSlabBackpressureTimeout;
+                }
+                ++retry_count;
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - wait_start);
+                if (elapsed >= kPosixShmSlabBackpressureWarnThreshold &&
+                    (!warned || (now - last_warn) >= kPosixShmSlabBackpressureWarnInterval)) {
+                    warned = true;
+                    last_warn = now;
+                    rdx_shm_producer_stats_t stats{};
+                    (void)shared_memory::PosixShmManager::instance().get_producer_stats(&stats);
+                    RDX_LOG_WARN(
+                        m_node_logger, __func__, false,
+                        "POSIX SHM slab full backpressure waiting {}ms (retries={}, active_leased={}/{}, "
+                        "retired_slabs={}, reclaimed_leases={})",
+                        elapsed.count(), retry_count,
+                        stats.active_leased_slots, stats.slot_count,
+                        stats.retired_slab_count, stats.total_reclaimed_leases);
+                }
+                if (now < deadline) {
+                    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+                    const auto slice = (remaining < kPosixShmSlabBackpressurePollSlice)
+                                           ? std::max(remaining, std::chrono::milliseconds(1))
+                                           : kPosixShmSlabBackpressurePollSlice;
+                    std::unique_lock<std::mutex> lock(m_window_state->mutex);
+                    m_window_state->cv.wait_for(lock, slice, [this, epoch_before]() {
+                        return _is_aborting_or_shutting_down() ||
+                               m_window_state->shm_release_epoch.load(std::memory_order_acquire) != epoch_before;
+                    });
+                    continue;
+                }
+            }
+
+            if (waiting && ret == RDX_SHM_ERR_SLAB_FULL) {
+                // Bounded backpressure wait elapsed: perform one final conversion with
+                // fail_on_slab_full=false so FrameMediator falls back cleanly to inline
+                // RosSerialized with intact metadata & pixels in strict FIFO order.
+                posix_shm::PosixShmLeaseScope fallback_scope(/*fail_on_slab_full=*/false);
+                const int fallback_ret = _create_target_data_with_policy(
+                    target_data, request, FramePayloadPolicy::Keep);
+                if (fallback_ret == 0) {
+                    out_shm_leases = fallback_scope.take_leases();
+                    (void)_pin_missing_goal_shm_tokens(target_data.get_goal(), out_shm_leases);
+                    if (out_fell_back_to_inline != nullptr) {
+                        *out_fell_back_to_inline = fallback_scope.did_fallback_to_inline();
+                    }
+                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - wait_start)
+                                                .count();
+                    RDX_LOG_WARN(
+                        m_node_logger, __func__, false,
+                        "POSIX SHM slab backpressure budget expired after {}ms (retries={}, fell_back_to_inline={})",
+                        elapsed_ms, retry_count,
+                        fallback_scope.did_fallback_to_inline() ? "true" : "false");
+                    return 0;
+                }
+                return fallback_ret;
+            }
+
+            return ret;
+        }
+    }
+
+    //! Lazily materialize an action goal into POSIX SHM, retrying with interruptible backpressure
+    //! on RDX_SHM_ERR_SLAB_FULL when serving required NoDrop downstreams before returning failure
+    //! so the caller can fall back cleanly to inline RosSerialized DDS transport.
+    int _materialize_goal_to_posix_shm_with_backpressure(
+        const TargetData_t &source_target,
+        bool wait_on_slab_full,
+        std::optional<TargetData_t> &out_target,
+        std::vector<shared_memory::PosixShmFrameLease> &out_leases)
+    {
+        _hint_posix_shm_node_name();
+        bool waiting = false;
+        bool warned = false;
+        size_t retry_count = 0;
+        std::chrono::steady_clock::time_point wait_start{};
+        std::chrono::steady_clock::time_point deadline{};
+        std::chrono::steady_clock::time_point last_warn{};
+        while (true) {
+            if (_is_aborting_or_shutting_down()) {
+                out_target.reset();
+                out_leases.clear();
+                return -1;
+            }
+            out_leases.clear();
+            out_target.emplace(source_target);
+            const uint64_t epoch_before =
+                m_window_state->shm_release_epoch.load(std::memory_order_acquire);
+            const int mat_ret = posix_shm::materialize_goal_to_posix_shm(
+                out_target->get_goal(), out_leases);
+            if (mat_ret == 0) {
+                if (warned) {
+                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - wait_start)
+                                                .count();
+                    RDX_LOG_WARN(
+                        m_node_logger, __func__, false,
+                        "POSIX SHM materialization backpressure resolved after {}ms (retries={})",
+                        elapsed_ms, retry_count);
+                }
+                return 0;
+            }
+            out_target.reset();
+            out_leases.clear();
+
+            if (mat_ret == RDX_SHM_ERR_SLAB_FULL && wait_on_slab_full) {
+                (void)check_in_flight_watchdogs(false);
+                if (_is_aborting_or_shutting_down()) {
+                    return -1;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (!waiting) {
+                    waiting = true;
+                    wait_start = now;
+                    deadline = now + kPosixShmSlabBackpressureTimeout;
+                }
+                ++retry_count;
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - wait_start);
+                if (elapsed >= kPosixShmSlabBackpressureWarnThreshold &&
+                    (!warned || (now - last_warn) >= kPosixShmSlabBackpressureWarnInterval)) {
+                    warned = true;
+                    last_warn = now;
+                    rdx_shm_producer_stats_t stats{};
+                    (void)shared_memory::PosixShmManager::instance().get_producer_stats(&stats);
+                    RDX_LOG_WARN(
+                        m_node_logger, __func__, false,
+                        "POSIX SHM materialization slab full backpressure waiting {}ms (retries={}, "
+                        "active_leased={}/{}, retired_slabs={}, reclaimed_leases={})",
+                        elapsed.count(), retry_count,
+                        stats.active_leased_slots, stats.slot_count,
+                        stats.retired_slab_count, stats.total_reclaimed_leases);
+                }
+                if (now < deadline) {
+                    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+                    const auto slice = (remaining < kPosixShmSlabBackpressurePollSlice)
+                                           ? std::max(remaining, std::chrono::milliseconds(1))
+                                           : kPosixShmSlabBackpressurePollSlice;
+                    std::unique_lock<std::mutex> lock(m_window_state->mutex);
+                    m_window_state->cv.wait_for(lock, slice, [this, epoch_before]() {
+                        return _is_aborting_or_shutting_down() ||
+                               m_window_state->shm_release_epoch.load(std::memory_order_acquire) != epoch_before;
+                    });
+                    continue;
+                }
+            }
+            return mat_ret;
+        }
     }
 
     mutable std::atomic<bool> m_posix_shm_name_hinted{false};

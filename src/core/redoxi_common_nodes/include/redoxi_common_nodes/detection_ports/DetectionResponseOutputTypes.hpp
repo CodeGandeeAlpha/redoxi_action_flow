@@ -154,7 +154,10 @@ class DeliveryRequest : public DeliveryRequestBase
         target_data.frame_data = source_data.frame_data;
         if (source_data.frame_data.has_value()) {
             auto fm = source_data.frame_data->to_frame_mediator();
-            fm.to_frame_msg(goal.frame_bundle.primary_frame);
+            const int ret = fm.to_frame_msg(goal.frame_bundle.primary_frame);
+            if (ret != 0) {
+                return ret;
+            }
         }
         // standard information is handled by base class
         return 0;

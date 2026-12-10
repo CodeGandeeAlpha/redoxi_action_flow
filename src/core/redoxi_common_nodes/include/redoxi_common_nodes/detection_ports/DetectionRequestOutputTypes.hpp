@@ -131,7 +131,10 @@ class DeliveryRequest : public DeliveryRequestBase
         // convert primary frame to goal
         {
             const auto &frame_data = source_data.get_primary_frame();
-            frame_data.to_frame_mediator().to_frame_msg(goal.frame_bundle.primary_frame);
+            const int ret = frame_data.to_frame_mediator().to_frame_msg(goal.frame_bundle.primary_frame);
+            if (ret != 0) {
+                return ret;
+            }
         }
 
         // convert secondary frame to goal
@@ -139,7 +142,10 @@ class DeliveryRequest : public DeliveryRequestBase
             auto &secondary_frame = source_data.get_secondary_frames();
             goal.frame_bundle.secondary_frames.clear();
             for (auto &frame : secondary_frame) {
-                frame.to_frame_mediator().to_frame_msg(goal.frame_bundle.secondary_frames.emplace_back());
+                const int ret = frame.to_frame_mediator().to_frame_msg(goal.frame_bundle.secondary_frames.emplace_back());
+                if (ret != 0) {
+                    return ret;
+                }
             }
         }
 
