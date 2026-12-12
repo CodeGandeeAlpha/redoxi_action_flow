@@ -179,6 +179,16 @@ class CallActionDriverBase : public OpenCloseNode
                                           const typename CalleeTypes::RequestOutputRequest_t &callee_request,
                                           const typename CalleeTypes::Downstream_t &downstream);
 
+    /** @brief Release request-owned state when dispatch or callee execution fails or is canceled. */
+    virtual void _on_callee_request_failed(const typename CalleeTypes::RequestOutputRequest_t &) noexcept {}
+
+    /** @brief Disable asynchronous failure callbacks before derived state is destroyed. */
+    void _disable_callee_failure_callbacks() noexcept
+    {
+        std::lock_guard<std::mutex> lock(m_failure_callback_state->mutex);
+        m_failure_callback_state->owner = nullptr;
+    }
+
   protected:
     // for accepting incoming requests
     std::shared_ptr<typename InputTypes::InputPort_t> m_input_port;
@@ -190,6 +200,14 @@ class CallActionDriverBase : public OpenCloseNode
     std::shared_ptr<InputRequestHandler_t> m_input_request_handler;
 
   private:
+    struct FailureCallbackState {
+        std::mutex mutex;
+        CallActionDriverBase *owner;
+        explicit FailureCallbackState(CallActionDriverBase *value) : owner(value) {}
+    };
+    std::shared_ptr<FailureCallbackState> m_failure_callback_state =
+        std::make_shared<FailureCallbackState>(this);
+
     using CalleeWrappedResult_t =
         typename rclcpp_action::ClientGoalHandle<typename CalleeTypes::RequestOutputAction_t>::WrappedResult;
 
@@ -371,12 +389,19 @@ class CallActionDriverBase : public OpenCloseNode
         }
 
         // call class member function
-        auto ret_member = _on_process_input_request(out_callee_request,
+        int ret_member;
+        try {
+            ret_member = _on_process_input_request(out_callee_request,
                                                     out_callee_enqueue_policy,
                                                     out_upstream_result,
                                                     source_data,
                                                     resource_token);
+        } catch (...) {
+            _on_callee_request_failed(*out_callee_request);
+            throw;
+        }
         if (ret_member != 0) {
+            _on_callee_request_failed(*out_callee_request);
             RDX_INFO_DEV(this, __func__, false, "Error in internal processing of input request, ret={}", ret_member);
             return ret_member;
         }
@@ -384,13 +409,19 @@ class CallActionDriverBase : public OpenCloseNode
         // then call user-defined callback
         int ret_user = 0;
         if (on_process_input_request) {
-            ret_user = on_process_input_request(out_callee_request,
+            try {
+                ret_user = on_process_input_request(out_callee_request,
                                                 out_callee_enqueue_policy,
                                                 out_upstream_result,
                                                 source_data,
                                                 resource_token);
+            } catch (...) {
+                _on_callee_request_failed(*out_callee_request);
+                throw;
+            }
         }
         if (ret_user != 0) {
+            _on_callee_request_failed(*out_callee_request);
             RDX_INFO_DEV(this, __func__, false, "Error in user-defined processing of input request, ret={}", ret_user);
             return ret_user;
         }
@@ -401,6 +432,7 @@ class CallActionDriverBase : public OpenCloseNode
                 (effective_signal == ControlSignalCode::Flush || effective_signal == ControlSignalCode::Terminate);
             if (effective_barrier && !is_barrier_signal) {
                 if (!_wait_for_barrier_emitted(m_next_dispatch_seq, true)) {
+                    _on_callee_request_failed(*out_callee_request);
                     return -1;
                 }
             }
@@ -411,10 +443,12 @@ class CallActionDriverBase : public OpenCloseNode
                 ordered_buffer = m_ordered_buffer;
             }
             if (!ordered_buffer || !m_callee_port || m_callee_port->get_downstreams().empty()) {
+                _on_callee_request_failed(*out_callee_request);
                 return -1;
             }
 
             if (!_acquire_concurrency_permit()) {
+                _on_callee_request_failed(*out_callee_request);
                 return -1;
             }
 
@@ -465,8 +499,9 @@ class CallActionDriverBase : public OpenCloseNode
             }
 
             auto prev_result_cb = std::move(out_callee_request->send_goal_options.result_callback);
+            auto failure_state = m_failure_callback_state;
             out_callee_request->send_goal_options.result_callback =
-                [slot, prev_result_cb = std::move(prev_result_cb)](const CalleeWrappedResult_t &wrapped_result) mutable {
+                [failure_state, slot, prev_result_cb = std::move(prev_result_cb)](const CalleeWrappedResult_t &wrapped_result) mutable {
                     if (!slot->resolved.exchange(true, std::memory_order_acq_rel)) {
                         if (wrapped_result.code == rclcpp_action::ResultCode::SUCCEEDED && wrapped_result.result) {
                             OrderedCalleeCompletion completion;
@@ -490,6 +525,12 @@ class CallActionDriverBase : public OpenCloseNode
 #endif
                             slot->ordered_buffer->complete(slot->seq, std::move(completion));
                         } else {
+                            {
+                                std::lock_guard<std::mutex> lock(failure_state->mutex);
+                                if (failure_state->owner) {
+                                    failure_state->owner->_on_callee_request_failed(slot->callee_request);
+                                }
+                            }
 #if RDX_ENABLE_INTER_PROCESS
                             slot->shm_leases.clear();
 #endif
@@ -630,6 +671,7 @@ template <AsyncActionInputPortConcept InputPortType,
 CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
     ~CallActionDriverBase() noexcept
 {
+    _disable_callee_failure_callbacks();
     _stop_step_thread();
     try {
         m_async_task_group.wait();
@@ -1222,6 +1264,10 @@ int CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>::
                       std::placeholders::_1, std::placeholders::_2,
                       std::placeholders::_3, std::placeholders::_4,
                       std::placeholders::_5);
+        m_input_request_handler->on_output_request_failed =
+            [this](const typename CalleeTypes::RequestOutputRequest_t &request) {
+                _on_callee_request_failed(request);
+            };
     }
 
     RDX_INFO_DEV(this, __func__, false, "{}", "Completed update of runtime configuration");
@@ -1274,6 +1320,7 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
         }
 
         if (!send_result.accepted()) {
+            _on_callee_request_failed(delivery_request);
             RDX_INFO_DEV(this, __func__, false,
                          "[msg_uuid={}] Failed to send concurrent callee request, tombstoning sequence",
                          msg_uuid_str);
@@ -1383,9 +1430,11 @@ void CallActionDriverBase<InputPortType, CalleeRequestPortType, OutputPortType>:
             _emit_callee_result_to_output(result.result, delivery_request, downstream);
         } else {
             RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Failed to retrieve request result", msg_uuid_str);
+            _on_callee_request_failed(delivery_request);
         }
     } else {
         RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Failed to get accepted goal for request", msg_uuid_str);
+        _on_callee_request_failed(delivery_request);
     }
 
 #ifdef RDX_ENABLE_PERF_PROFILE

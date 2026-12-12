@@ -86,6 +86,9 @@ struct REDOXI_VIDEO_VIEWER_PUBLIC ViewerSinkConfig {
     //! Maximum milliseconds GET /snapshot.jpg waits for a fresh frame when no cached JPEG exists.
     int http_snapshot_wait_ms = 500;
 
+    //! Positive browser health-probe and reconnect interval in milliseconds.
+    int http_reconnect_interval_ms = 1000;
+
     //! When true, MjpegHttpSink keeps the latest JPEG warm even when zero clients are connected.
     bool http_keep_latest_snapshot = false;
 
@@ -162,6 +165,7 @@ struct REDOXI_VIDEO_VIEWER_PUBLIC ViewerSinkConfig {
         JS_MEMBER(http_max_clients),
         JS_MEMBER(http_send_timeout_ms),
         JS_MEMBER(http_snapshot_wait_ms),
+        JS_MEMBER(http_reconnect_interval_ms),
         JS_MEMBER(http_keep_latest_snapshot),
         JS_MEMBER(enable_video_file),
         JS_MEMBER(video_output_path),

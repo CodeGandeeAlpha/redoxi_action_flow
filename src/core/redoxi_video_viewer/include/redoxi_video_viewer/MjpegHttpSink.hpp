@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -26,7 +27,7 @@ namespace redoxi_works::video_viewer
  * - @c GET /stream (@c multipart/x-mixed-replace; boundary=frame with latest-frame drop)
  * - @c GET /snapshot.jpg (@c image/jpeg, or @c 503 Service Unavailable if no frame exists yet)
  * - @c GET /health (JSON status containing @c frames_presented, @c jpeg_encoded_count,
- *   @c active_clients, and @c fps)
+ *   @c active_clients, @c fps, and connection-specific progress with @c ?client=token)
  *
  * Uses @c SO_REUSEADDR, @c MSG_NOSIGNAL, and @c SO_SNDTIMEO so abrupt client disconnects
  * never raise @c SIGPIPE or block other clients or the viewer node. Supports ephemeral port
@@ -75,9 +76,9 @@ class REDOXI_VIDEO_VIEWER_PUBLIC MjpegHttpSink : public IViewerSink
     void _accept_loop();
     void _handle_client(int client_fd);
     void _serve_index(int client_fd) const;
-    void _serve_health(int client_fd) const;
+    void _serve_health(int client_fd, const std::string &client_token) const;
     void _serve_snapshot(int client_fd);
-    void _serve_stream(int client_fd);
+    void _serve_stream(int client_fd, const std::string &client_token);
     void _serve_simple_response(int client_fd,
                                 int status_code,
                                 const char *status_text,
@@ -88,6 +89,7 @@ class REDOXI_VIDEO_VIEWER_PUBLIC MjpegHttpSink : public IViewerSink
     void _notify_accept_wakeup() noexcept;
 
     ViewerSinkConfig m_config;
+    std::string m_session_id;
     std::atomic<bool> m_open{false};
     std::atomic<bool> m_running{false};
     std::atomic<uint16_t> m_bound_port{0};
@@ -99,6 +101,12 @@ class REDOXI_VIDEO_VIEWER_PUBLIC MjpegHttpSink : public IViewerSink
     mutable std::mutex m_clients_mutex;
     std::condition_variable m_workers_cv;
     std::set<int> m_client_fds;
+    /** @brief Progress is retained only while its stream connection is owned. */
+    struct StreamProgress {
+        std::string token;
+        uint64_t last_frame = 0;
+    };
+    std::map<int, StreamProgress> m_stream_progress;
     size_t m_active_worker_threads = 0;
 
     mutable std::mutex m_frame_mutex;

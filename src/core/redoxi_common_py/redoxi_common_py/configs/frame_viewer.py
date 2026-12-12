@@ -247,6 +247,9 @@ class ViewerSinkConfig(JsonConvertible):
     http_snapshot_wait_ms : int
         Maximum milliseconds ``GET /snapshot.jpg`` waits for a fresh frame when
         no cached JPEG exists. Defaults to ``500``.
+    http_reconnect_interval_ms : int
+        Positive browser health-probe and reconnect interval in milliseconds.
+        Defaults to ``1000``.
     http_keep_latest_snapshot : bool
         When ``True``, ``MjpegHttpSink`` keeps the latest JPEG warm even when
         zero clients are connected. Defaults to ``False``.
@@ -289,6 +292,7 @@ class ViewerSinkConfig(JsonConvertible):
     http_max_clients: int = field(default=8, validator=_validate_positive_int)
     http_send_timeout_ms: int = field(default=1000, validator=_validate_positive_int)
     http_snapshot_wait_ms: int = field(default=500, validator=_validate_positive_int)
+    http_reconnect_interval_ms: int = field(default=1000, validator=_validate_positive_int)
     http_keep_latest_snapshot: bool = field(
         default=False,
         validator=av.instance_of(bool),

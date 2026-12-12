@@ -230,6 +230,9 @@ class PullProcessSendHandler
                 sent = m_output_port->try_push_request(output_request);
             }
             if (!sent) {
+                if (on_output_request_failed) {
+                    on_output_request_failed(output_request);
+                }
                 RDX_INFO_DEV(nullptr, __func__, true, "[msg_uuid={}] Failed to send data to output port, releasing resource token", msg_uuid_str);
                 release_token(resource_token);
                 try {
@@ -296,6 +299,9 @@ class PullProcessSendHandler
                                                            std::shared_ptr<const InputSourceData_t> source_data,
                                                            ResourceToken_t &resource_token)>;
     OnProcessInputDataCallback_t on_process_input_data;
+
+    /** @brief Release request-owned state when the prepared output cannot be enqueued. */
+    std::function<void(const OutputRequest_t &)> on_output_request_failed;
 
     //! Alias for callback when input data is processed
     using OnInputDataProcessedCallback_t = std::function<void(OutputRequest_t &request,

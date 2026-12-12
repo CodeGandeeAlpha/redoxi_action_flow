@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -47,7 +48,7 @@ bool send_all_nosignal(int fd, const void *data, size_t size) noexcept
     return true;
 }
 
-bool read_http_request(int fd, std::string &method, std::string &path)
+bool read_http_request(int fd, std::string &method, std::string &path, std::string &client_token)
 {
     std::string raw;
     raw.reserve(512);
@@ -78,6 +79,22 @@ bool read_http_request(int fd, std::string &method, std::string &path)
     }
     const size_t qpos = target.find('?');
     path = (qpos == std::string::npos) ? target : target.substr(0, qpos);
+    if (qpos != std::string::npos) {
+        std::istringstream query(target.substr(qpos + 1));
+        std::string item;
+        while (std::getline(query, item, '&')) {
+            if (item.rfind("client=", 0) != 0) {
+                continue;
+            }
+            const auto token = item.substr(7);
+            if (!token.empty() && token.size() <= 128 &&
+                std::all_of(token.begin(), token.end(), [](unsigned char c) {
+                    return std::isalnum(c) || c == '-' || c == '_';
+                })) {
+                client_token = token;
+            }
+        }
+    }
     return !path.empty();
 }
 
@@ -132,6 +149,12 @@ int MjpegHttpSink::open(const ViewerSinkConfig &config)
         return -1;
     }
 
+    if (config.http_reconnect_interval_ms <= 0) {
+        RCLCPP_ERROR(rclcpp::get_logger(kLoggerName),
+                     "MjpegHttpSink: http_reconnect_interval_ms must be positive");
+        return -1;
+    }
+    m_session_id = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     m_config = config;
     m_config.http_max_clients = std::max(1, m_config.http_max_clients);
     m_config.http_send_timeout_ms = std::max(50, m_config.http_send_timeout_ms);
@@ -408,6 +431,7 @@ void MjpegHttpSink::_unregister_client_fd(int client_fd)
 {
     std::lock_guard<std::mutex> lock(m_clients_mutex);
     m_client_fds.erase(client_fd);
+    m_stream_progress.erase(client_fd);
     if (m_active_worker_threads > 0) {
         --m_active_worker_threads;
     }
@@ -472,18 +496,19 @@ void MjpegHttpSink::_handle_client(int client_fd)
 {
     std::string method;
     std::string path;
-    if (read_http_request(client_fd, method, path)) {
+    std::string client_token;
+    if (read_http_request(client_fd, method, path, client_token)) {
         if (method != "GET" && method != "HEAD") {
             _serve_simple_response(
                 client_fd, 405, "Method Not Allowed", "text/plain", "Method Not Allowed\n");
         } else if (path == "/" || path == "/index.html") {
             _serve_index(client_fd);
         } else if (path == "/health") {
-            _serve_health(client_fd);
+            _serve_health(client_fd, client_token);
         } else if (path == "/snapshot.jpg") {
             _serve_snapshot(client_fd);
         } else if (path == "/stream") {
-            _serve_stream(client_fd);
+            _serve_stream(client_fd, client_token);
         } else {
             _serve_simple_response(
                 client_fd, 404, "Not Found", "text/plain", "Not Found\n");
@@ -514,26 +539,94 @@ void MjpegHttpSink::_serve_simple_response(int client_fd,
 
 void MjpegHttpSink::_serve_index(int client_fd) const
 {
-    static const std::string kIndexHtml =
-        "<!DOCTYPE html>\n"
-        "<html lang=\"en\"><head><meta charset=\"utf-8\">"
-        "<title>Redoxi Live Viewer</title>"
-        "<style>"
-        "body{margin:0;background:#111;color:#eee;font-family:sans-serif;text-align:center;}"
-        "header{padding:10px;background:#1d1f24;border-bottom:1px solid #333;}"
-        "a{color:#6cf;margin:0 8px;}"
-        "img{max-width:100%;height:auto;display:block;margin:12px auto;border:1px solid #333;}"
-        "</style></head>"
-        "<body>"
-        "<header><strong>Redoxi Live Viewer</strong> "
-        "<a href=\"/snapshot.jpg\">Snapshot</a> "
-        "<a href=\"/health\">Health</a></header>"
-        "<img src=\"/stream\" alt=\"Redoxi Live Stream\"/>"
-        "</body></html>\n";
-    _serve_simple_response(client_fd, 200, "OK", "text/html; charset=utf-8", kIndexHtml);
+    const std::string html = R"HTML(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Redoxi Live Viewer</title>
+<style>body{margin:0;background:#111;color:#eee;font-family:sans-serif;text-align:center}
+header{padding:10px;background:#1d1f24}a{color:#6cf;margin:0 8px}
+img{max-width:100%;height:auto;margin:12px auto}img[hidden]{display:none}</style></head>
+<body><header><strong>Redoxi Live Viewer</strong>
+<a href="/snapshot.jpg">Snapshot</a><a href="/health">Health</a>
+<span id="status" role="status">Connecting</span></header>
+<img id="stream" hidden alt="Redoxi Live Stream">
+<script>
+'use strict';
+const interval = )HTML" + std::to_string(m_config.http_reconnect_interval_ms) + R"HTML(;
+const stream = document.getElementById('stream');
+const status = document.getElementById('status');
+let stopped = false, timer = null, controller = null, session = null, connecting = false;
+let attemptedAt = 0;
+const client = Date.now().toString(36) + Math.random().toString(36).slice(2);
+let attempt = 0, token = '';
+function disconnected() {
+  stream.hidden = true;
+  stream.removeAttribute('src');
+  connecting = false;
+  status.textContent = 'Disconnected — reconnecting';
+}
+function connect() {
+  connecting = true;
+  attemptedAt = Date.now();
+  token = client + '-' + (++attempt);
+  stream.hidden = true;
+  status.textContent = 'Connecting';
+  stream.src = '/stream?client=' + token + '&t=' + Date.now();
+}
+stream.onload = () => {
+  connecting = false;
+  stream.hidden = false;
+  status.textContent = 'Live';
+};
+stream.onerror = disconnected;
+async function probe() {
+  if (stopped) return;
+  controller = new AbortController();
+  const requestedToken = token;
+  const timeout = setTimeout(() => controller?.abort(), interval);
+  try {
+    const response = await fetch('/health?client=' + requestedToken + '&t=' + Date.now(), {
+      cache: 'no-store', signal: controller.signal
+    });
+    if (!response.ok) throw new Error('Unavailable');
+    const health = await response.json();
+    if (stopped) return;
+    if (session !== health.session_id) {
+      session = health.session_id;
+      disconnected();
+      connect();
+    } else if (!stream.hasAttribute('src')) {
+      connect();
+    } else if (requestedToken === token) {
+      if (health.stream_active && health.stream_last_frame > 0) {
+        connecting = false;
+        stream.hidden = false;
+        status.textContent = 'Live';
+      } else if ((!connecting && !health.stream_active) || Date.now() - attemptedAt >= 2 * interval) {
+        disconnected();
+        connect();
+      }
+    }
+
+  } catch (_) {
+    if (!stopped) disconnected();
+  } finally {
+    clearTimeout(timeout);
+    controller = null;
+    if (!stopped) timer = setTimeout(probe, interval);
+  }
+}
+window.addEventListener('pagehide', () => {
+  stopped = true;
+  clearTimeout(timer);
+  controller?.abort();
+  stream.removeAttribute('src');
+});
+probe();
+</script></body></html>
+)HTML";
+    _serve_simple_response(client_fd, 200, "OK", "text/html; charset=utf-8", html);
 }
 
-void MjpegHttpSink::_serve_health(int client_fd) const
+void MjpegHttpSink::_serve_health(int client_fd, const std::string &client_token) const
 {
     double fps = 0.0;
     {
@@ -544,10 +637,26 @@ void MjpegHttpSink::_serve_health(int client_fd) const
     char fps_buf[64];
     std::snprintf(fps_buf, sizeof(fps_buf), "%.2f", fps);
 
+    bool stream_active = false;
+    uint64_t stream_last_frame = 0;
+    if (!client_token.empty()) {
+        std::lock_guard<std::mutex> lock(m_clients_mutex);
+        for (const auto &[fd, progress] : m_stream_progress) {
+            (void)fd;
+            if (progress.token == client_token) {
+                stream_active = true;
+                stream_last_frame = std::max(stream_last_frame, progress.last_frame);
+            }
+        }
+    }
+
     std::ostringstream oss;
     oss << "{\"frames_presented\":" << m_frames_presented.load(std::memory_order_relaxed)
         << ",\"jpeg_encoded_count\":" << m_jpeg_encoded_count.load(std::memory_order_relaxed)
         << ",\"active_clients\":" << m_active_stream_clients.load(std::memory_order_acquire)
+        << ",\"session_id\":\"" << m_session_id << "\""
+        << ",\"stream_active\":" << (stream_active ? "true" : "false")
+        << ",\"stream_last_frame\":" << stream_last_frame
         << ",\"fps\":" << fps_buf
         << "}\n";
     _serve_simple_response(client_fd, 200, "OK", "application/json", oss.str());
@@ -604,7 +713,7 @@ void MjpegHttpSink::_serve_snapshot(int client_fd)
     (void)send_all_nosignal(client_fd, jpeg->data(), jpeg->size());
 }
 
-void MjpegHttpSink::_serve_stream(int client_fd)
+void MjpegHttpSink::_serve_stream(int client_fd, const std::string &client_token)
 {
     if (m_active_stream_clients.load(std::memory_order_acquire) >=
         static_cast<size_t>(m_config.http_max_clients)) {
@@ -618,6 +727,10 @@ void MjpegHttpSink::_serve_stream(int client_fd)
     }
 
     AtomicCounterScope client_guard(m_active_stream_clients);
+    {
+        std::lock_guard<std::mutex> lock(m_clients_mutex);
+        m_stream_progress.emplace(client_fd, StreamProgress{client_token, 0});
+    }
 
     static const std::string kStreamHeader =
         "HTTP/1.1 200 OK\r\n"
@@ -686,6 +799,10 @@ void MjpegHttpSink::_serve_stream(int client_fd)
             !send_all_nosignal(client_fd, jpeg->data(), jpeg->size()) ||
             !send_all_nosignal(client_fd, "\r\n", 2)) {
             break;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_clients_mutex);
+            m_stream_progress.at(client_fd).last_frame = last_sent_seq;
         }
     }
 }
