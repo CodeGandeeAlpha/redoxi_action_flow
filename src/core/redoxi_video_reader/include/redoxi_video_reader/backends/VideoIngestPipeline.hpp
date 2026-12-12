@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,7 @@ struct VideoIngestPipelineConfig {
     std::string output_image_encoding{"bgr8"};             //!< Requested output encoding ("bgr8", "rgb8", "mono8").
     bool use_decoder{true};                                //!< True for compressed input packets; false for raw NV12/YUYV.
     DecoderOpenConfig decoder_config;                      //!< Decoder open parameters when use_decoder is true.
+    ScalerOptions scaler_options;                          //!< User tuning retained across geometry changes.
 };
 
 /**
@@ -68,7 +70,7 @@ class REDOXI_VIDEO_READER_PUBLIC VideoIngestPipeline
      * @param config Pipeline configuration.
      * @param error_out Optional diagnostic error string populated on failure.
      * @param warning_out Optional warning string populated when `AUTO` mode falls back to CPU.
-     * @return 0 on success, negative error code on failure.
+     * @return 0 on success, -EINVAL for invalid configuration, another negative code on backend failure.
      */
     int open(const VideoIngestPipelineConfig &config,
              std::string *error_out = nullptr,
@@ -154,6 +156,12 @@ class REDOXI_VIDEO_READER_PUBLIC VideoIngestPipeline
     /** @brief True if the primary configured scaler is hardware-accelerated. */
     bool is_scaler_hardware() const noexcept;
 
+    /** @brief Thread-safe snapshot of the settings applied by the active backends. */
+    EffectiveVideoBackendConfig effective_config() const;
+
+    /** @brief Pipeline-thread marker that changes when scaler settings become effective. */
+    uint64_t scaler_config_revision() const noexcept { return m_scaler_config_revision; }
+
     /** @brief True if any frame fell back from hardware scaling to CPU scaling (e.g., upscale). */
     bool used_scaler_fallback() const noexcept { return m_used_scaler_fallback; }
 
@@ -167,6 +175,8 @@ class REDOXI_VIDEO_READER_PUBLIC VideoIngestPipeline
     uint64_t software_scaled_frame_count() const noexcept { return m_sw_scaled_frame_count; }
 
   private:
+    void _set_effective_scaler_config(IFrameScaler &scaler);
+
     int _ensure_scaler_for_geometry(int in_width,
                                     int in_height,
                                     int out_width,
@@ -180,6 +190,10 @@ class REDOXI_VIDEO_READER_PUBLIC VideoIngestPipeline
     std::shared_ptr<IVideoDecoder> m_decoder;
     std::shared_ptr<IFrameScaler> m_primary_scaler;
     std::shared_ptr<IFrameScaler> m_cpu_scaler;
+    mutable std::mutex m_effective_mutex;
+    EffectiveVideoBackendConfig m_effective_config;
+    IFrameScaler *m_last_scaler{nullptr};
+    uint64_t m_scaler_config_revision{0};
 
     cv::Size m_hw_scaler_in_size{0, 0};
     cv::Size m_hw_scaler_out_size{0, 0};

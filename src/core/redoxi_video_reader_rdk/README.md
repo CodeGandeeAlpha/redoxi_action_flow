@@ -28,3 +28,9 @@ Use `-DRDK_ROOT=/sdk/prefix` or override `RDK_MEDIA_INCLUDE_DIR`, `RDK_VPF_INCLU
 - `HbMemModuleGuard` manages process-wide reference-counted `hb_mem_module_open()` and `hb_mem_module_close()` calls across all active decoders, scalers, and outstanding `Nv12FrameHandle` owners.
 - Both plugins link with `LINKER:-z,nodelete` so Hobot SDK libraries remain mapped through process exit after `pluginlib` releases its handles.
 - Returned `Nv12FrameHandle` instances hold RAII shared session references (`owner`), so frames remain safely readable and destructible even if `close()` is called on the decoder or scaler before the handle is released.
+
+## Backend tuning
+
+Reader startup accepts the [decoder and scaler options](../redoxi_video_reader/README.md). The RDK decoder uses 2–16 input buffers, 3–31 output buffers, and a 20–5000 ms frame dequeue timeout. PYM uses 2–16 output buffers, a 50–5000 ms frame timeout, and a boolean output-cache setting. Invalid values fail before SDK initialization. Cached output is invalidated before CPU reads. The uncached option bypasses that invalidation.
+
+Apply tuning when initializing the reader. File replay, RTSP or USB reconnect, and PYM reopen for new geometry carry the same options into each new session. CPU thread count applies when the CPU decoder is selected. JPEG/MJPEG CPU decoding stays synchronous and accepts an automatic count or one thread. The backend diagnostics report the applied options and selected backend.

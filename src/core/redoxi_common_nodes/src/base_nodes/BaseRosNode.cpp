@@ -103,6 +103,10 @@ int BaseRosNode::init(std::shared_ptr<RootInitConfig_t> init_config,
         return -1;
     }
 
+    (void)configure_process_resources(init_config && init_config->process_resources
+                                         ? *init_config->process_resources
+                                         : ProcessResourceConfig{});
+
     {
         auto ret = _update_init_config(init_config);
         if (ret != 0) {

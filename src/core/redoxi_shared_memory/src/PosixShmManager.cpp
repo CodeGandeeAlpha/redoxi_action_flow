@@ -1,10 +1,9 @@
 #include <redoxi_shared_memory/PosixShmManager.hpp>
+#include <redoxi_basic_cpp/configs/process_resources.hpp>
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -22,21 +21,6 @@ namespace
 {
 
 #if RDX_ENABLE_INTER_PROCESS
-
-std::string to_lower_trimmed(const char *raw)
-{
-    if (raw == nullptr) {
-        return {};
-    }
-    std::string s(raw);
-    auto is_space = [](unsigned char c) { return std::isspace(c) != 0; };
-    s.erase(s.begin(), std::find_if(s.begin(), s.end(), [&](unsigned char c) { return !is_space(c); }));
-    s.erase(std::find_if(s.rbegin(), s.rend(), [&](unsigned char c) { return !is_space(c); }).base(), s.end());
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return s;
-}
 
 std::string default_process_comm_name()
 {
@@ -127,32 +111,9 @@ int PosixShmManager::dtype_string_to_cv_depth(std::string_view dtype) noexcept
     return -1;
 }
 
-bool PosixShmManager::is_runtime_posix_shm_enabled() noexcept
+bool PosixShmManager::is_runtime_posix_shm_enabled()
 {
-#if !RDX_ENABLE_INTER_PROCESS
-    return false;
-#else
-    try {
-        const std::string enable_val = to_lower_trimmed(std::getenv(config_keys::env::ShmEnable.data()));
-        if (!enable_val.empty()) {
-            if (enable_val == "0" || enable_val == "false" || enable_val == "no" || enable_val == "off") {
-                return false;
-            }
-        }
-
-        const std::string service_val = to_lower_trimmed(std::getenv(config_keys::env::ServiceType.data()));
-        if (!service_val.empty()) {
-            if (service_val == PosixShmServiceType || service_val == "auto") {
-                return true;
-            }
-            // Explicit non-posix_shm service (e.g. "none", "inline", "v6d", "boostshm") disables POSIX SHM.
-            return false;
-        }
-        return true;
-    } catch (...) {
-        return false;
-    }
-#endif
+    return get_process_resources().posix_shm_enabled();
 }
 
 PosixShmManager &PosixShmManager::instance()
@@ -349,8 +310,8 @@ int32_t PosixShmManager::_ensure_producer_locked(uint64_t initial_capacity_hint,
 
     rdx_shm_producer_config_t cfg{};
     cfg.node_name = m_impl->node_name.empty() ? "rdx_proc" : m_impl->node_name.c_str();
-    cfg.slot_count = 0; // Respect RDX_SHM_SLOT_COUNT env or default 24.
-    cfg.flags = 0;      // Run startup dead-PID orphan sweep.
+    cfg.slot_count = static_cast<uint32_t>(get_process_resources().posix_shm_slot_count);
+    cfg.flags = 0; // Run startup dead-PID orphan sweep.
     cfg.initial_slot_capacity = align_up_4k(initial_capacity_hint);
 
     rdx_shm_producer_t *raw = nullptr;

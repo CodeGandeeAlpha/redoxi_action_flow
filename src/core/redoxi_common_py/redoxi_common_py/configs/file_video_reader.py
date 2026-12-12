@@ -28,8 +28,15 @@ from redoxi_common_py.configs.base_node import (
     BaseRosNodeInitConfig,
     BaseRosNodeRuntimeConfig,
     ModelConfig,
+    ModelDevice,
+    RdkModelOptions,
+    RdkTensorFormat,
 )
 from redoxi_common_py.configs.video_reader_base import (
+    BackendVideoReaderInitConfig,
+    BackendVideoReaderRuntimeConfig,
+    DecoderOptions,
+    ScalerOptions,
     VideoBackendMode,
     VideoReaderBaseInitConfig,
     VideoReaderBaseRuntimeConfig,
@@ -46,7 +53,7 @@ __all__ = [
 
 
 @define(kw_only=True)
-class FileVideoReaderInitConfig(VideoReaderBaseInitConfig):
+class FileVideoReaderInitConfig(BackendVideoReaderInitConfig):
     """Static initialization configuration for ``FileVideoReader`` nodes.
 
     Attributes
@@ -77,7 +84,7 @@ class FileVideoReaderInitConfig(VideoReaderBaseInitConfig):
 
 
 @define(kw_only=True)
-class FileVideoReaderRuntimeConfig(VideoReaderBaseRuntimeConfig):
+class FileVideoReaderRuntimeConfig(BackendVideoReaderRuntimeConfig):
     """Runtime configuration for ``FileVideoReader`` nodes.
 
     Attributes
@@ -96,6 +103,9 @@ class FileVideoReaderRuntimeConfig(VideoReaderBaseRuntimeConfig):
 
     def __attrs_post_init__(self) -> None:
         """Validate time-range bounds between start and end timestamps."""
+        super().__attrs_post_init__()
+        if self.video_start_time > 2**63 - 1 or self.video_end_time > 2**63 - 1:
+            raise ValueError("'video_start_time' and 'video_end_time' must fit in signed 64-bit integers")
         if self.video_end_time < -1:
             raise ValueError(
                 f"'video_end_time' must be >= -1, got {self.video_end_time}"
@@ -143,6 +153,13 @@ _REEXPORTS = (
     InterProcessPayloadPolicy,
     JsonConvertible,
     ModelConfig,
+    ModelDevice,
+    RdkModelOptions,
+    RdkTensorFormat,
+    BackendVideoReaderInitConfig,
+    BackendVideoReaderRuntimeConfig,
+    DecoderOptions,
+    ScalerOptions,
     OutputPortConfig,
     RedoxiTimeUnit,
     RetryPolicy,

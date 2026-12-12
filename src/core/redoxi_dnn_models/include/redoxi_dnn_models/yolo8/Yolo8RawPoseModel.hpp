@@ -39,6 +39,9 @@ class Yolo8RawPoseModel : public Yolo8PoseModel
     std::string get_model_output_dtype() const override;
 
   protected:
+    /** @brief Reject an explicit RDK layout incompatible with raw-pose NCHW. */
+    void validate_model_config(const InitConfig_t &config) const override;
+
     /** @brief Require static NCHW input and uniquely identifiable float32 raw pose heads. */
     void validate_output_ports(ModelPortInfo::ConstPtr input_port,
                                const ModelPortInfo::ConstPtrMap &output_ports) const override;

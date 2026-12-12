@@ -32,6 +32,9 @@ from redoxi_common_py.configs.base_node import (
     BaseRosNodeInitConfig,
     BaseRosNodeRuntimeConfig,
     ModelConfig,
+    ModelDevice,
+    RdkModelOptions,
+    RdkTensorFormat,
 )
 
 __all__ = (
@@ -439,7 +442,10 @@ _REEXPORTS = (
     InterProcessPayloadPolicy,
     JsonConvertible,
     ModelConfig,
+    ModelDevice,
     OutputPortConfig,
+    RdkModelOptions,
+    RdkTensorFormat,
     RedoxiTimeUnit,
     RetryPolicy,
 )

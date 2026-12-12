@@ -28,7 +28,9 @@ class Yolo8ModelBase : public RedoxiModelInference
     virtual int open(KeyValueStore::Ptr params) override;
     virtual bool is_open() const override;
     virtual int close() override;
+    /** @brief Return effective RDK model metadata or the wrapper's initialization settings. */
     virtual KeyValueStore::ConstPtr get_model_metadata() const override;
+    /** @brief Return effective RDK runtime metadata or the wrapper's initialization settings. */
     virtual KeyValueStore::ConstPtr get_inference_metadata() const override;
     virtual int do_inference(InferenceInOutData::Ptr inout_data) override;
 
@@ -57,6 +59,9 @@ class Yolo8ModelBase : public RedoxiModelInference
     virtual std::string get_model_output_dtype() const;
 
   protected:
+    /** @brief Validate wrapper-specific configuration before creating a backend. */
+    virtual void validate_model_config(const InitConfig_t &config) const;
+
     /**
      * @brief Validate model-specific output ports before committing a newly opened backend.
      * @param input_port The sole image input, already checked to have rank four.
@@ -76,7 +81,8 @@ class Yolo8ModelBase : public RedoxiModelInference
     ModelPortInfo::ConstPtr m_model_input_info;
     ModelPortInfo::ConstPtr m_model_output_info;
 
-    std::shared_ptr<InitConfig_t> m_init_params;
+    KeyValueStore::ConstPtr m_model_metadata;
+    KeyValueStore::ConstPtr m_inference_metadata;
 
     // model-specific parameters, tied to ultralytics yolov8 architecture
     // int64_t m_num_classes{-1};                // number of classes, different for each model

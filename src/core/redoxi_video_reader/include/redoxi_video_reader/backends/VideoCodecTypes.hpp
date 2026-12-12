@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -189,6 +190,21 @@ inline cv::Size resolve_target_image_size(const cv::Size &src_size,
     return src_size;
 }
 
+/** @brief Report a field error for an unsupported ingest output format. */
+inline const char *video_output_format_error(const cv::Size &size, std::string_view encoding) noexcept
+{
+    if (size.width != -1 && size.width <= 0) {
+        return "output_image_size.width must be -1 or positive";
+    }
+    if (size.height != -1 && size.height <= 0) {
+        return "output_image_size.height must be -1 or positive";
+    }
+    if (encoding != "bgr8" && encoding != "rgb8" && encoding != "mono8") {
+        return "output_image_encoding must be bgr8, rgb8, or mono8";
+    }
+    return nullptr;
+}
+
 /**
  * @brief Non-owning view of one compressed bitstream packet submitted to an IVideoDecoder.
  */
@@ -297,10 +313,62 @@ struct Nv12FrameHandle {
     }
 };
 
-/**
- * @brief Initialization parameters passed to IVideoDecoder::open().
- */
-struct DecoderOpenConfig {
+/** @brief User-configurable tuning for compressed video decoding. */
+struct DecoderOptions {
+    int input_buffer_count{4};   //!< RDK bitstream buffers, range 2–16.
+    int output_buffer_count{8};  //!< RDK frame buffers, range 3–31.
+    int dequeue_timeout_ms{200}; //!< RDK frame wait in milliseconds, range 20–5000.
+    int thread_count{0};         //!< CPU decoder thread count (0 leaves selection to the backend).
+
+    /** @brief Report the first invalid field, or nullptr when all fields are valid. */
+    const char *validation_error() const noexcept
+    {
+        if (input_buffer_count < 2 || input_buffer_count > 16) {
+            return "decoder_options.input_buffer_count must be in [2, 16]";
+        }
+        if (output_buffer_count < 3 || output_buffer_count > 31) {
+            return "decoder_options.output_buffer_count must be in [3, 31]";
+        }
+        if (dequeue_timeout_ms < 20 || dequeue_timeout_ms > 5000) {
+            return "decoder_options.dequeue_timeout_ms must be in [20, 5000]";
+        }
+        if (thread_count < 0) {
+            return "decoder_options.thread_count must be non-negative";
+        }
+        return nullptr;
+    }
+};
+
+/** @brief Report a codec-specific incompatibility for CPU decoder tuning. */
+inline const char *cpu_decoder_options_error(VideoCodecId codec, const DecoderOptions &options) noexcept
+{
+    if ((codec == VideoCodecId::JPEG || codec == VideoCodecId::MJPEG) && options.thread_count > 1) {
+        return "decoder_options.thread_count must be 0 or 1 for synchronous CPU JPEG/MJPEG decoding";
+    }
+    return nullptr;
+}
+
+/** @brief User-configurable tuning for frame scaling. */
+struct ScalerOptions {
+    int output_buffer_count{4}; //!< RDK output buffers, range 2–16.
+    int timeout_ms{200};        //!< RDK frame wait in milliseconds, range 50–5000.
+    bool output_cached{true};  //!< Whether to cache RDK output buffers for CPU reads.
+
+    /** @brief Report the first invalid field, or nullptr when all fields are valid. */
+    const char *validation_error() const noexcept
+    {
+        if (output_buffer_count < 2 || output_buffer_count > 16) {
+            return "scaler_options.output_buffer_count must be in [2, 16]";
+        }
+        if (timeout_ms < 50 || timeout_ms > 5000) {
+            return "scaler_options.timeout_ms must be in [50, 5000]";
+        }
+        return nullptr;
+    }
+};
+
+/** @brief Initialization parameters passed to IVideoDecoder::open(). */
+struct DecoderOpenConfig : DecoderOptions {
     VideoCodecId codec{VideoCodecId::UNKNOWN}; //!< Compressed bitstream codec identifier.
     int coded_width{0};                        //!< Coded frame width hint (0 if unknown before headers).
     int coded_height{0};                       //!< Coded frame height hint (0 if unknown before headers).
@@ -308,23 +376,39 @@ struct DecoderOpenConfig {
     std::vector<uint8_t> extradata;            //!< Optional codec extradata (SPS/PPS/VPS or container header).
     int av_codec_id{0};                        //!< Optional raw AVCodecID integer for CPU libavcodec fallback.
     const void *av_codecpar{nullptr};          //!< Optional non-owning const AVCodecParameters* valid during open() only.
-    int input_buffer_count{4};                 //!< Hardware decoder input bitstream buffer count hint.
-    int output_buffer_count{8};                //!< Hardware decoder output frame buffer count hint.
-    int dequeue_timeout_ms{200};               //!< Bounded per-call wait timeout (ms) for hardware decode/drain.
-    int thread_count{0};                       //!< CPU software decoder thread count hint (0 = auto).
 };
 
 /**
  * @brief Initialization parameters passed to IFrameScaler::open().
  */
-struct ScalerOpenConfig {
+struct ScalerOpenConfig : ScalerOptions {
     int input_width{0};        //!< Input NV12 frame width in pixels.
     int input_height{0};       //!< Input NV12 frame height in pixels.
     int output_width{0};       //!< Target NV12 frame width in pixels.
     int output_height{0};      //!< Target NV12 frame height in pixels.
-    int output_buffer_count{4}; //!< Hardware scaler output buffer count hint.
-    int timeout_ms{200};       //!< Bounded per-frame hardware scaling timeout in milliseconds.
-    bool output_cached{true};  //!< Request cached ION output buffers for fast NEON CPU reads.
+};
+
+/** @brief Decoder settings applied by an open backend. Empty fields are inapplicable. */
+struct EffectiveDecoderConfig {
+    std::string backend;                   //!< Empty when decoding is bypassed or closed.
+    std::optional<int> input_buffer_count; //!< Applied RDK bitstream buffers.
+    std::optional<int> output_buffer_count; //!< Applied RDK frame buffers.
+    std::optional<int> dequeue_timeout_ms; //!< Applied RDK dequeue timeout in milliseconds.
+    std::optional<int> thread_count;       //!< Effective CPU decoder thread count.
+};
+
+/** @brief Scaler settings applied by an open backend. */
+struct EffectiveScalerConfig {
+    std::string backend;                   //!< Empty until a frame requires scaling.
+    std::optional<ScalerOptions> options;  //!< Applied RDK tuning, absent for CPU scaling.
+    cv::Size input_size;                   //!< Input geometry used to open the backend.
+    cv::Size output_size;                  //!< Target geometry used to open the backend.
+};
+
+/** @brief Last actual decoder and scaler initialization settings for one reader session. */
+struct EffectiveVideoBackendConfig {
+    EffectiveDecoderConfig decoder;
+    EffectiveScalerConfig scaler;
 };
 
 } // namespace redoxi_works::video_readers

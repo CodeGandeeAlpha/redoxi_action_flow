@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from functools import partial
 from typing import Any, ClassVar
 
 import attrs.validators as av
@@ -30,6 +31,9 @@ from redoxi_common_py.configs.base_node import (
     BaseRosNodeInitConfig,
     BaseRosNodeRuntimeConfig,
     ModelConfig,
+    ModelDevice,
+    RdkModelOptions,
+    RdkTensorFormat,
 )
 
 ExampleConfig: dict[str, Any] = {
@@ -89,6 +93,10 @@ ExampleConfig: dict[str, Any] = {
 __all__ = (
     [
         "VideoBackendMode",
+        "DecoderOptions",
+        "ScalerOptions",
+        "BackendVideoReaderInitConfig",
+        "BackendVideoReaderRuntimeConfig",
         "VideoReaderBaseInitConfig",
         "VideoReaderBaseRuntimeConfig",
     ]
@@ -137,8 +145,8 @@ def _validate_positive_int(
     """Validate that an attribute value is a strictly positive ``int``."""
     _validate_strict_int(_instance, attribute, value)
     assert isinstance(value, int)
-    if value <= 0:
-        raise ValueError(f"'{attribute.name}' must be > 0, got {value}")
+    if not 0 < value <= 2**31 - 1:
+        raise ValueError(f"'{attribute.name}' must be a positive 32-bit integer, got {value}")
 
 
 def _validate_non_negative_int(
@@ -165,6 +173,75 @@ def _validate_non_empty_str(
         )
     if not value.strip():
         raise ValueError(f"'{attribute.name}' must be a non-empty string")
+
+
+def _validate_bounded_int(
+    instance: object,
+    attribute: Attribute[Any],
+    value: int,
+    *,
+    minimum: int,
+    maximum: int,
+) -> None:
+    _validate_strict_int(instance, attribute, value)
+    if not minimum <= value <= maximum:
+        raise ValueError(
+            f"'{attribute.name}' must be in [{minimum}, {maximum}], got {value}"
+        )
+
+
+@define(kw_only=True)
+class DecoderOptions(JsonConvertible):
+    """Startup tuning shared by file, RTSP, and USB decoders.
+
+    Attributes
+    ----------
+    input_buffer_count : int
+        RDK bitstream buffers, from 2 through 16.
+    output_buffer_count : int
+        RDK frame buffers, from 3 through 31.
+    dequeue_timeout_ms : int
+        RDK frame dequeue timeout in milliseconds, from 20 through 5000.
+    thread_count : int
+        CPU decoder threads. Zero leaves thread selection to the backend.
+        CPU JPEG/MJPEG permits zero or one for synchronous decoding.
+    """
+
+    input_buffer_count: int = field(
+        default=4, validator=partial(_validate_bounded_int, minimum=2, maximum=16)
+    )
+    output_buffer_count: int = field(
+        default=8, validator=partial(_validate_bounded_int, minimum=3, maximum=31)
+    )
+    dequeue_timeout_ms: int = field(
+        default=200, validator=partial(_validate_bounded_int, minimum=20, maximum=5000)
+    )
+    thread_count: int = field(
+        default=0, validator=partial(_validate_bounded_int, minimum=0, maximum=2**31 - 1)
+    )
+
+
+@define(kw_only=True)
+class ScalerOptions(JsonConvertible):
+    """Startup tuning shared by file, RTSP, and USB frame scalers.
+
+    Attributes
+    ----------
+    output_buffer_count : int
+        RDK output buffers, from 2 through 16.
+    timeout_ms : int
+        RDK frame scaling timeout in milliseconds, from 50 through 5000.
+    output_cached : bool
+        Whether RDK output buffers use CPU caching.
+    """
+
+    output_buffer_count: int = field(
+        default=4, validator=partial(_validate_bounded_int, minimum=2, maximum=16)
+    )
+    timeout_ms: int = field(
+        default=200, validator=partial(_validate_bounded_int, minimum=50, maximum=5000)
+    )
+    output_cached: bool = field(default=True, validator=av.instance_of(bool))
 
 
 @define(kw_only=True)
@@ -198,6 +275,26 @@ class VideoReaderBaseInitConfig(baseNodeCfg.BaseRosNodeInitConfig):
     crop_cfg_path: str | None = field(
         default=None,
         validator=av.optional(av.instance_of(str)),
+    )
+
+
+@define(kw_only=True)
+class BackendVideoReaderInitConfig(VideoReaderBaseInitConfig):
+    """Shared initialization tuning for readers using the NV12 ingest pipeline.
+
+    Attributes
+    ----------
+    decoder_options : DecoderOptions
+        Decoder tuning. Raw input bypasses decoding.
+    scaler_options : ScalerOptions
+        Scaler tuning. Applied whenever frame geometry requires scaling.
+    """
+
+    decoder_options: DecoderOptions = field(
+        factory=DecoderOptions, validator=av.instance_of(DecoderOptions)
+    )
+    scaler_options: ScalerOptions = field(
+        factory=ScalerOptions, validator=av.instance_of(ScalerOptions)
     )
 
 
@@ -240,6 +337,24 @@ class VideoReaderBaseRuntimeConfig(baseNodeCfg.BaseRosNodeRuntimeConfig):
     frame_request_policy: portCfg.DeliveryPolicy | None = field(default=None)
 
 
+@define(kw_only=True)
+class BackendVideoReaderRuntimeConfig(VideoReaderBaseRuntimeConfig):
+    """Runtime output format supported by the NV12 ingest pipeline."""
+
+    def __attrs_post_init__(self) -> None:
+        """Validate output encoding and signed 32-bit dimensions."""
+        if not isinstance(self.output_image_size, ImageSize):
+            raise TypeError("'output_image_size' must be an ImageSize")
+        for axis in ("width", "height"):
+            value = getattr(self.output_image_size, axis)
+            if type(value) is not int:
+                raise TypeError(f"'output_image_size.{axis}' must be an int")
+            if value != -1 and not 0 < value <= 2**31 - 1:
+                raise ValueError(f"'output_image_size.{axis}' must be -1 or a positive 32-bit integer")
+        if self.output_image_encoding not in ("rgb8", "bgr8", "mono8"):
+            raise ValueError("'output_image_encoding' must be rgb8, bgr8, or mono8")
+
+
 _REEXPORTS = (
     BaseRosNodeConfig,
     BaseRosNodeInitConfig,
@@ -255,6 +370,9 @@ _REEXPORTS = (
     InterProcessPayloadPolicy,
     JsonConvertible,
     ModelConfig,
+    ModelDevice,
+    RdkModelOptions,
+    RdkTensorFormat,
     OutputPortConfig,
     RedoxiTimeUnit,
     RetryPolicy,

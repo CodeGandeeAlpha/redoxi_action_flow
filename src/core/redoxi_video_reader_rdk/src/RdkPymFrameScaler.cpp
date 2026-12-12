@@ -171,6 +171,7 @@ struct PymSession {
     uint32_t in_stride_uv{0};
     uint32_t out_width{0};
     uint32_t out_height{0};
+    uint32_t output_buffer_count{0};
     bool output_cached{true};
 
     ~PymSession() noexcept
@@ -249,7 +250,7 @@ int create_pym_session(const ScalerOpenConfig &config,
 
     pym_cfg.hw_id = 0u;
     pym_cfg.pym_mode = PYM_M2M_MODE; // Offline feedback mode (3)
-    pym_cfg.output_buf_num = static_cast<uint32_t>(std::clamp(config.output_buffer_count, 2, 16));
+    pym_cfg.output_buf_num = static_cast<uint32_t>(config.output_buffer_count);
     pym_cfg.fb_buf_num = 2u;
     pym_cfg.layer_num_trans_next = 0;
     pym_cfg.layer_num_share_prev = -1;
@@ -351,7 +352,8 @@ int create_pym_session(const ScalerOpenConfig &config,
     session->in_stride_uv = in_stride_uv;
     session->out_width = plan.out_width;
     session->out_height = plan.out_height;
-    session->output_cached = config.output_cached;
+    session->output_buffer_count = alloc_attr.buffers_num;
+    session->output_cached = (alloc_attr.flags & HB_MEM_USAGE_CACHED) != 0;
 
     out_session = std::move(session);
     return 0;
@@ -544,6 +546,13 @@ int RdkPymFrameScaler::open(const ScalerOpenConfig &config, std::string *error_o
 {
     close();
 
+    if (const char *error = config.validation_error()) {
+        if (error_out != nullptr) {
+            *error_out = error;
+        }
+        return -EINVAL;
+    }
+
     if (!is_available(error_out)) {
         return -EACCES;
     }
@@ -577,6 +586,22 @@ int RdkPymFrameScaler::open(const ScalerOpenConfig &config, std::string *error_o
 bool RdkPymFrameScaler::is_open() const noexcept
 {
     return m_impl && m_impl->session != nullptr && m_impl->session->started;
+}
+
+EffectiveScalerConfig RdkPymFrameScaler::effective_config() const
+{
+    auto effective = IFrameScaler::effective_config();
+    if (is_open()) {
+        const auto &config = m_impl->config;
+        effective.options = ScalerOptions{
+            static_cast<int>(m_impl->session->output_buffer_count),
+            config.timeout_ms,
+            m_impl->session->output_cached,
+        };
+        effective.input_size = cv::Size(config.input_width, config.input_height);
+        effective.output_size = cv::Size(config.output_width, config.output_height);
+    }
+    return effective;
 }
 
 int RdkPymFrameScaler::scale(const Nv12FrameHandle &input,
@@ -686,7 +711,7 @@ int RdkPymFrameScaler::scale(const Nv12FrameHandle &input,
     std::memset(&out_owner->img_group, 0, sizeof(out_owner->img_group));
 
     const uint32_t timeout_ms =
-        static_cast<uint32_t>(std::clamp(m_impl->config.timeout_ms, 50, 5000));
+        static_cast<uint32_t>(m_impl->config.timeout_ms);
     hobot_status get_ret = 0;
     {
         std::lock_guard<std::mutex> lock(m_impl->session->mutex);

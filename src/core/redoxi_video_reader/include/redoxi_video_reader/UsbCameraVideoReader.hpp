@@ -8,6 +8,7 @@
 #include <opencv2/core.hpp>
 
 #include <redoxi_video_reader/backends/VideoCodecTypes.hpp>
+#include <redoxi_video_reader/base/VideoReaderBackendOptions.hpp>
 #include <redoxi_video_reader/base/VideoReaderBase.hpp>
 #include <redoxi_video_reader/visibility_control.h>
 
@@ -54,6 +55,19 @@ struct InitConfig : public RedoxiVideoReaderBase::InitConfig_t {
     //! Frame scaler backend selection policy ("auto", "rdk", or "cpu").
     std::string scaler_backend = "auto";
 
+    //! Optional decoder tuning, independent of stream metadata.
+    DecoderOptions decoder_options;
+
+    //! Optional scaler tuning, independent of negotiated geometry.
+    ScalerOptions scaler_options;
+
+    /** @brief Parse source-specific settings from the node's JSON parameter. */
+    static void parse_from_node_parameters(InitConfig *config, const common_nodes::BaseRosNode *node)
+    {
+        validate_video_reader_node_json(node->get_json_parameters(), VideoReaderSource::Usb);
+        RedoxiVideoReaderBase::InitConfig_t::parse_from_node_parameters(config, node);
+    }
+
     JS_OBJECT_WITH_SUPER(
         JS_SUPER(RedoxiVideoReaderBase::InitConfig_t),
         JS_MEMBER(device_path),
@@ -66,6 +80,8 @@ struct InitConfig : public RedoxiVideoReaderBase::InitConfig_t {
         JS_MEMBER(reconnect_enabled),
         JS_MEMBER(reconnect_delay_ms),
         JS_MEMBER(decoder_backend),
+        JS_MEMBER(decoder_options),
+        JS_MEMBER(scaler_options),
         JS_MEMBER(scaler_backend));
 };
 
@@ -110,6 +126,9 @@ class REDOXI_VIDEO_READER_PUBLIC UsbCameraVideoReader : public RedoxiVideoReader
 
     /** @brief Return the active primary scaler backend identifier (empty if closed). */
     std::string get_active_scaler_name() const;
+
+    /** @brief Inspect the tuning applied by the reader's latest decoder and scaler opens. */
+    EffectiveVideoBackendConfig get_effective_backend_config() const;
 
     /** @brief Return true when the active decoder is hardware-accelerated. */
     bool is_decoder_hardware() const noexcept;

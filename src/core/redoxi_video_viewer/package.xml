@@ -22,7 +22,6 @@
   <depend>redoxi_public_msgs</depend>
   <depend>redoxi_common_nodes</depend>
   <depend>redoxi_shared_memory</depend>
-  <depend>redoxi_cmake_utils</depend>
   <depend>json_struct</depend>
 
   <depend>nlohmann-json3-dev</depend>

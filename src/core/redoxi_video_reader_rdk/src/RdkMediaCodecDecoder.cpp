@@ -829,6 +829,13 @@ int RdkMediaCodecDecoder::open(const DecoderOpenConfig &config, std::string *err
 {
     close();
 
+    if (const char *error = config.validation_error()) {
+        if (error_out != nullptr) {
+            *error_out = error;
+        }
+        return -EINVAL;
+    }
+
     const media_codec_id_t mc_id = map_codec_id(config.codec);
     if (mc_id == MEDIA_CODEC_ID_NONE) {
         if (error_out != nullptr) {
@@ -869,10 +876,8 @@ int RdkMediaCodecDecoder::open(const DecoderOpenConfig &config, std::string *err
     params.feed_mode = MC_FEEDING_MODE_FRAME_SIZE;
     params.pix_fmt = MC_PIXEL_FORMAT_NV12;
     params.bitstream_buf_size = compute_bitstream_buf_size(config.coded_width, config.coded_height);
-    params.bitstream_buf_count =
-        static_cast<hb_u32>(std::clamp(config.input_buffer_count, 2, 16));
-    params.frame_buf_count =
-        static_cast<hb_u32>(std::clamp(config.output_buffer_count, 3, 31));
+    params.bitstream_buf_count = static_cast<hb_u32>(config.input_buffer_count);
+    params.frame_buf_count = static_cast<hb_u32>(config.output_buffer_count);
     params.external_bitstream_buf = 0;
 
     switch (mc_id) {
@@ -938,7 +943,7 @@ int RdkMediaCodecDecoder::open(const DecoderOpenConfig &config, std::string *err
     m_impl->bitstream_buf_size = params.bitstream_buf_size;
     m_impl->bitstream_buf_count = params.bitstream_buf_count;
     m_impl->frame_buf_count = static_cast<int>(params.frame_buf_count);
-    m_impl->dequeue_timeout_ms = std::clamp(config.dequeue_timeout_ms, 20, 5000);
+    m_impl->dequeue_timeout_ms = config.dequeue_timeout_ms;
 
     if (!is_jpeg_codec_id(mc_id) &&
         has_annexb_start_code(config.extradata.data(), config.extradata.size())) {
@@ -951,6 +956,17 @@ int RdkMediaCodecDecoder::open(const DecoderOpenConfig &config, std::string *err
 bool RdkMediaCodecDecoder::is_open() const noexcept
 {
     return m_impl && m_impl->session != nullptr && m_impl->session->started;
+}
+
+EffectiveDecoderConfig RdkMediaCodecDecoder::effective_config() const
+{
+    auto effective = IVideoDecoder::effective_config();
+    if (is_open()) {
+        effective.input_buffer_count = static_cast<int>(m_impl->bitstream_buf_count);
+        effective.output_buffer_count = m_impl->frame_buf_count;
+        effective.dequeue_timeout_ms = m_impl->dequeue_timeout_ms;
+    }
+    return effective;
 }
 
 int RdkMediaCodecDecoder::decode(const EncodedPacket &packet,

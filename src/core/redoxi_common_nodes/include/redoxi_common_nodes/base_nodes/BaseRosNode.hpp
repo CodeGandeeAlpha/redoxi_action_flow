@@ -22,6 +22,7 @@ using BaseLifecycleNode = rclcpp_lifecycle::LifecycleNode;
 #include <lifecycle_msgs/msg/state.hpp>
 #include <lifecycle_msgs/msg/transition.hpp>
 #include <json_struct/json_struct.h>
+#include <redoxi_basic_cpp/configs/process_resources.hpp>
 #include <redoxi_common_nodes/redoxi_common_nodes.hpp>
 #include <redoxi_common_cpp/common_concepts.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
@@ -31,7 +32,7 @@ namespace redoxi_works::common_nodes
 
 class BaseRosNode;
 
-// template <TimeDurationConcept TimeUnit = DefaultTimeUnit_t>
+/** @brief Initialization settings shared by all lifecycle node configurations. */
 class BaseRosNodeInitConfig
 {
   public:
@@ -39,6 +40,9 @@ class BaseRosNodeInitConfig
 
     //! for annotation only, do not change it
     std::string _time_unit = _get_time_unit_name<TimeUnit_t>();
+
+    //! Optional startup overrides for shared resources in this node's process.
+    std::shared_ptr<ProcessResourceConfig> process_resources;
 
   public:
     virtual ~BaseRosNodeInitConfig() = default;
@@ -50,7 +54,7 @@ class BaseRosNodeInitConfig
     static void parse_from_node_parameters(T *config, const BaseRosNode *node);
 
   public:
-    JS_OBJECT(JS_MEMBER(_time_unit));
+    JS_OBJECT(JS_MEMBER(_time_unit), JS_MEMBER(process_resources));
 };
 
 // template <TimeDurationConcept TimeUnit = DefaultTimeUnit_t>

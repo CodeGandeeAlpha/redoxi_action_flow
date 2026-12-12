@@ -80,6 +80,16 @@ class REDOXI_VIDEO_READER_PUBLIC IFrameScaler
      */
     virtual bool is_open() const noexcept = 0;
 
+    /** @brief Inspect the settings consumed by the active scaler. */
+    virtual EffectiveScalerConfig effective_config() const
+    {
+        EffectiveScalerConfig config;
+        if (is_open()) {
+            config.backend = backend_name();
+        }
+        return config;
+    }
+
     /**
      * @brief Scale one NV12 frame to the configured output dimensions.
      *

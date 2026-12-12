@@ -385,7 +385,7 @@ struct UsbCameraVideoReader::Impl {
 
         // Request and mmap V4L2 ring buffers.
         v4l2_requestbuffers req{};
-        req.count = static_cast<uint32_t>(std::max(2, init_cfg.v4l2_buffer_count));
+        req.count = static_cast<uint32_t>(init_cfg.v4l2_buffer_count);
         req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         req.memory = V4L2_MEMORY_MMAP;
         if (xioctl(fd, VIDIOC_REQBUFS, &req) != 0 || req.count < 2) {
@@ -429,6 +429,8 @@ struct UsbCameraVideoReader::Impl {
         VideoIngestPipelineConfig pipe_cfg;
         pipe_cfg.decoder_mode = decoder_mode;
         pipe_cfg.scaler_mode = scaler_mode;
+        static_cast<DecoderOptions &>(pipe_cfg.decoder_config) = init_cfg.decoder_options;
+        pipe_cfg.scaler_options = init_cfg.scaler_options;
         pipe_cfg.output_image_size = rt_cfg.output_image_size;
         pipe_cfg.output_image_encoding = rt_cfg.output_image_encoding;
         if (negotiated_fourcc == V4L2_PIX_FMT_MJPEG) {
@@ -458,13 +460,14 @@ struct UsbCameraVideoReader::Impl {
         }
 
         RDX_INFO_PRODUCTION(owner, __func__,
-                            "UsbCameraVideoReader opened '{}' ({} {}x{}@{:.1f}fps, bufs={}, decoder={}, scaler={})",
+                            "UsbCameraVideoReader opened '{}' ({} {}x{}@{:.1f}fps, bufs={}, requested_bufs={}, decoder={}, scaler={})",
                             init_cfg.device_path,
                             fourcc_to_string(negotiated_fourcc),
                             negotiated_width,
                             negotiated_height,
                             negotiated_fps,
                             mmap_buffers.size(),
+                            init_cfg.v4l2_buffer_count,
                             pipeline.active_decoder_name().empty() ? "none(raw)" : pipeline.active_decoder_name(),
                             pipeline.active_scaler_name());
         return 0;
@@ -524,6 +527,11 @@ std::string UsbCameraVideoReader::get_active_scaler_name() const
     return m_usb_impl ? m_usb_impl->pipeline.active_scaler_name() : std::string();
 }
 
+EffectiveVideoBackendConfig UsbCameraVideoReader::get_effective_backend_config() const
+{
+    return m_usb_impl ? m_usb_impl->pipeline.effective_config() : EffectiveVideoBackendConfig{};
+}
+
 bool UsbCameraVideoReader::is_decoder_hardware() const noexcept
 {
     return m_usb_impl ? m_usb_impl->pipeline.is_decoder_hardware() : false;
@@ -547,13 +555,35 @@ int UsbCameraVideoReader::_open()
         RDX_LOG_ERROR(this, __func__, "{}", "UsbCameraVideoReader: missing init or runtime configuration");
         return -1;
     }
-
-    if (init_config->device_path.empty() || init_config->capture_width <= 0 ||
-        init_config->capture_height <= 0 || init_config->capture_fps <= 0 ||
-        init_config->v4l2_buffer_count < 2 || init_config->read_timeout_ms <= 0 ||
-        init_config->reconnect_delay_ms < 0) {
-        RDX_LOG_ERROR(this, __func__, "{}", "UsbCameraVideoReader: invalid capture configuration parameter");
+    if (const char *error = video_output_format_error(runtime_config->output_image_size,
+                                                       runtime_config->output_image_encoding)) {
+        RDX_LOG_ERROR(this, __func__, "UsbCameraVideoReader: {}", error);
         return -1;
+    }
+    if (const char *error = init_config->decoder_options.validation_error()) {
+        RDX_LOG_ERROR(this, __func__, "UsbCameraVideoReader: {}", error);
+        return -1;
+    }
+    if (const char *error = init_config->scaler_options.validation_error()) {
+        RDX_LOG_ERROR(this, __func__, "UsbCameraVideoReader: {}", error);
+        return -1;
+    }
+
+    const std::pair<bool, const char *> invalid_fields[] = {
+        {init_config->device_path.find_first_not_of(" \t\r\n\f\v") == std::string::npos,
+         "device_path must not be empty"},
+        {init_config->capture_width <= 0, "capture_width must be positive"},
+        {init_config->capture_height <= 0, "capture_height must be positive"},
+        {init_config->capture_fps <= 0, "capture_fps must be positive"},
+        {init_config->v4l2_buffer_count < 2, "v4l2_buffer_count must be >= 2"},
+        {init_config->read_timeout_ms <= 0, "read_timeout_ms must be positive"},
+        {init_config->reconnect_delay_ms <= 0, "reconnect_delay_ms must be positive"},
+    };
+    for (const auto &[invalid, message] : invalid_fields) {
+        if (invalid) {
+            RDX_LOG_ERROR(this, __func__, "UsbCameraVideoReader: {}", message);
+            return -1;
+        }
     }
 
     if (!m_usb_impl) {
@@ -578,6 +608,13 @@ int UsbCameraVideoReader::_open()
         RDX_LOG_ERROR(this, __func__, "UsbCameraVideoReader: invalid scaler_backend '{}'",
                       init_config->scaler_backend);
         return -1;
+    }
+    if (m_usb_impl->decoder_mode == VideoBackendMode::CPU &&
+        m_usb_impl->requested_fourcc == V4L2_PIX_FMT_MJPEG) {
+        if (const char *error = cpu_decoder_options_error(VideoCodecId::MJPEG, init_config->decoder_options)) {
+            RDX_LOG_ERROR(this, __func__, "UsbCameraVideoReader: {}", error);
+            return -1;
+        }
     }
 
     return m_usb_impl->open_v4l2_and_pipeline(this, *init_config, *runtime_config, true);

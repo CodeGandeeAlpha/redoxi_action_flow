@@ -17,7 +17,7 @@ class REDOXI_INFERENCE_RDK_PUBLIC RdkModelConfig : public defaults::DefaultKeyVa
     RdkModelConfig &operator=(const RdkModelConfig &) = delete;
   private:
     std::string m_path, m_device = "rdk", m_model_name, m_format = "nchw";
-    int64_t m_device_index = 0, m_timeout_ms = 10000;
+    int64_t m_device_index = 0, m_timeout_ms = rdk_config::DefaultTaskTimeoutMs;
 };
 
 /** @brief Native boundary types supported by this backend. */

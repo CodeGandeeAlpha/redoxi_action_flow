@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from functools import partial
 
 import attrs.validators as av
 from attrs import define, field
@@ -30,13 +31,20 @@ from redoxi_common_py.configs.base_node import (
     BaseRosNodeInitConfig,
     BaseRosNodeRuntimeConfig,
     ModelConfig,
+    ModelDevice,
+    RdkModelOptions,
+    RdkTensorFormat,
 )
 from redoxi_common_py.configs.video_reader_base import (
+    BackendVideoReaderInitConfig,
+    BackendVideoReaderRuntimeConfig,
+    DecoderOptions,
+    ScalerOptions,
     VideoBackendMode,
     VideoReaderBaseInitConfig,
     VideoReaderBaseRuntimeConfig,
+    _validate_bounded_int,
     _validate_non_empty_str,
-    _validate_non_negative_int,
     _validate_positive_int,
 )
 
@@ -77,7 +85,7 @@ class RtspTransport(str, Enum):
 
 
 @define(kw_only=True)
-class IpCameraVideoReaderInitConfig(VideoReaderBaseInitConfig):
+class IpCameraVideoReaderInitConfig(BackendVideoReaderInitConfig):
     """Static initialization configuration for ``IpCameraVideoReader`` nodes.
 
     Attributes
@@ -138,7 +146,7 @@ class IpCameraVideoReaderInitConfig(VideoReaderBaseInitConfig):
     )
     reconnect_max_delay_ms: int = field(default=5000, validator=_validate_positive_int)
     max_reconnect_attempts: int = field(
-        default=0, validator=_validate_non_negative_int
+        default=0, validator=partial(_validate_bounded_int, minimum=0, maximum=2**31 - 1)
     )
     live_queue_capacity: int = field(default=2, validator=_validate_positive_int)
     drop_stale_frames: bool = field(default=True, validator=av.instance_of(bool))
@@ -161,7 +169,7 @@ class IpCameraVideoReaderInitConfig(VideoReaderBaseInitConfig):
 
 
 @define(kw_only=True)
-class IpCameraVideoReaderRuntimeConfig(VideoReaderBaseRuntimeConfig):
+class IpCameraVideoReaderRuntimeConfig(BackendVideoReaderRuntimeConfig):
     """Runtime configuration for ``IpCameraVideoReader`` nodes."""
 
 
@@ -201,6 +209,13 @@ _REEXPORTS = (
     InterProcessPayloadPolicy,
     JsonConvertible,
     ModelConfig,
+    ModelDevice,
+    RdkModelOptions,
+    RdkTensorFormat,
+    BackendVideoReaderInitConfig,
+    BackendVideoReaderRuntimeConfig,
+    DecoderOptions,
+    ScalerOptions,
     OutputPortConfig,
     RedoxiTimeUnit,
     RetryPolicy,

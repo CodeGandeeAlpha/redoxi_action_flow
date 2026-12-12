@@ -143,6 +143,13 @@ std::vector<float> decode_pose_heads(const std::array<RawPoseHeadView, 9> &heads
     return output;
 }
 
+void Yolo8RawPoseModel::validate_model_config(const InitConfig_t &config) const
+{
+    if (config.rdk && config.rdk->tensor_format != "nchw") {
+        throw std::invalid_argument("rdk.tensor_format must be 'nchw' for a raw-pose model");
+    }
+}
+
 void Yolo8RawPoseModel::validate_output_ports(
     ModelPortInfo::ConstPtr input_port,
     const ModelPortInfo::ConstPtrMap &output_ports) const

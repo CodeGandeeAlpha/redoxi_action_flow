@@ -80,6 +80,7 @@ set(srcfiles
   src/VideoSourceFromUrl.cpp
   src/base/VideoReaderBase.cpp
   src/base/VideoReaderBaseTypes.cpp
+  src/base/VideoReaderBackendOptions.cpp
   src/FFmpegVideoReader.cpp
   src/backends/Nv12ColorConvert.cpp
   src/backends/CpuVideoBackends.cpp

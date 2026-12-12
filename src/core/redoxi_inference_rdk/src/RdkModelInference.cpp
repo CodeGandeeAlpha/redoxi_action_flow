@@ -40,7 +40,7 @@ struct ModelState
     std::vector<std::shared_ptr<RdkModelPortInfo>> inputs, outputs;
     std::shared_ptr<RdkModelConfig> config;
     std::shared_ptr<RuntimeMetadata> runtime;
-    int timeout_ms = 10000;
+    int timeout_ms = rdk_config::DefaultTaskTimeoutMs;
     ~ModelState() { if (pack) hbDNNRelease(pack); }
 };
 
@@ -120,9 +120,9 @@ RdkModelConfig::RdkModelConfig()
     register_key({common_config_keys::ModelPath, "string", "Path to an S100 HBM pack"}, &m_path);
     register_key({common_config_keys::DeviceType, "string", "Must be rdk"}, &m_device);
     register_key({common_config_keys::DeviceIndex, "int64", "Physical device index; only zero is supported"}, &m_device_index);
-    register_key({"model_name", "string", "Name within HBM pack; empty selects a single-model pack"}, &m_model_name);
-    register_key({"task_timeout_ms", "int64", "Positive inference wait timeout in milliseconds"}, &m_timeout_ms);
-    register_key({"tensor_format", "string", "Logical feature-map interpretation: nchw or nhwc"}, &m_format);
+    register_key({rdk_config::ModelName, "string", "Name within HBM pack; empty selects a single-model pack"}, &m_model_name);
+    register_key({rdk_config::TaskTimeoutMs, "int64", "Positive inference wait timeout in milliseconds"}, &m_timeout_ms);
+    register_key({rdk_config::TensorFormat, "string", "Logical feature-map interpretation: nchw or nhwc"}, &m_format);
 }
 
 struct RdkModelInference::Impl
@@ -193,30 +193,49 @@ int RdkModelInference::open(KeyValueStore::Ptr parameters)
     auto state = std::make_shared<ModelState>();
     state->config = std::make_shared<RdkModelConfig>();
     // Copy values individually: DefaultKeyValueStore contains pointers to its own members.
-    for (const auto &key : state->config->get_all_keys()) {
-        if (!parameters->has_key(key.name)) continue;
+    for (const auto &key : parameters->get_all_keys()) {
+        if (!state->config->has_key(key.name)) {
+            throw std::invalid_argument("Unknown RDK configuration field: " + key.name);
+        }
+        int status = -1;
         if (key.dtype == "string") {
             std::string value;
-            check(parameters->get_string(&value, key.name), "read string configuration");
-            check(state->config->set_string(key.name, value), "copy string configuration");
-        } else {
+            if (parameters->get_string(&value, key.name) == 0) {
+                status = state->config->set_string(key.name, value);
+            }
+        } else if (key.dtype == "int64") {
             int64_t value = 0;
-            check(parameters->get_int(&value, key.name), "read integer configuration");
-            check(state->config->set_int(key.name, value), "copy integer configuration");
+            if (parameters->get_int(&value, key.name) == 0) {
+                status = state->config->set_int(key.name, value);
+            }
+        }
+        if (status != 0) {
+            throw std::invalid_argument("Invalid type for RDK configuration field: " + key.name);
         }
     }
     std::string path, device, model_name, format;
     int64_t index = 0, timeout = 0;
     state->config->get_string(&path, common_config_keys::ModelPath);
     state->config->get_string(&device, common_config_keys::DeviceType);
-    state->config->get_string(&model_name, "model_name");
-    state->config->get_string(&format, "tensor_format");
+    state->config->get_string(&model_name, rdk_config::ModelName);
+    state->config->get_string(&format, rdk_config::TensorFormat);
     state->config->get_int(&index, common_config_keys::DeviceIndex);
-    state->config->get_int(&timeout, "task_timeout_ms");
-    if (device != "rdk" || index != 0 || timeout <= 0 || timeout > std::numeric_limits<int32_t>::max() ||
-        (format != "nchw" && format != "nhwc") || std::filesystem::path(path).extension() != ".hbm" ||
-        !std::filesystem::is_regular_file(path))
-        throw std::invalid_argument("RDK requires an existing .hbm, device_type=rdk, device_index=0, positive timeout, and nchw/nhwc format");
+    state->config->get_int(&timeout, rdk_config::TaskTimeoutMs);
+    if (device != common_device_types::RDK) {
+        throw std::invalid_argument("RDK device_type must be 'rdk'");
+    }
+    if (index != 0) {
+        throw std::invalid_argument("RDK device_index must be 0");
+    }
+    if (timeout < 1 || timeout > std::numeric_limits<int32_t>::max()) {
+        throw std::invalid_argument("RDK task_timeout_ms must be in [1, 2147483647]");
+    }
+    if (format != "nchw" && format != "nhwc") {
+        throw std::invalid_argument("RDK tensor_format must be 'nchw' or 'nhwc'");
+    }
+    if (std::filesystem::path(path).extension() != ".hbm" || !std::filesystem::is_regular_file(path)) {
+        throw std::invalid_argument("RDK model_path must identify an existing .hbm file");
+    }
     state->timeout_ms = static_cast<int>(timeout);
     const char *filename = path.c_str();
     check(hbDNNInitializeFromFiles(&state->pack, &filename, 1), "load HBM");
@@ -229,9 +248,9 @@ int RdkModelInference::open(KeyValueStore::Ptr parameters)
     }
     bool found = false;
     for (int i = 0; i < count; ++i) found = found || model_name == names[i];
-    if (!found) throw std::invalid_argument("Requested RDK model_name is absent from HBM pack");
+    if (!found) throw std::invalid_argument("RDK model_name is absent from HBM pack: " + model_name);
     check(hbDNNGetModelHandle(&state->model, state->pack, model_name.c_str()), "select model");
-    state->config->set_string("model_name", model_name);
+    state->config->set_string(rdk_config::ModelName, model_name);
     auto enumerate = [&](bool input) {
         int port_count = 0;
         check(input ? hbDNNGetInputCount(&port_count, state->model) : hbDNNGetOutputCount(&port_count, state->model), "count ports");
@@ -254,6 +273,7 @@ int RdkModelInference::open(KeyValueStore::Ptr parameters)
     enumerate(false);
     state->runtime = std::make_shared<RuntimeMetadata>();
     std::cout << "RDK HBM backend: " << state->runtime->dnn << "; model=" << model_name
+              << "; task_timeout_ms=" << state->timeout_ms << "; tensor_format=" << format
               << "; inputs=" << state->inputs.size() << "; outputs=" << state->outputs.size() << "; execution=BPU\n";
     m_impl->state = std::move(state);
     return 0;

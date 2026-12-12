@@ -686,6 +686,14 @@ class AsyncActionOutputPort : public IStartStopProtocol
             RDX_RAISE_ERROR("[{}] init_config must not be nullptr", __func__);
         }
 
+        const int backpressure_timeout_ms = init_config->get_posix_shm_backpressure_timeout_ms();
+        if (backpressure_timeout_ms < 0) {
+            RDX_RAISE_ERROR("[{}] posix_shm_backpressure_timeout_ms must be non-negative", __func__);
+        }
+#if RDX_ENABLE_INTER_PROCESS
+        m_posix_shm_backpressure_timeout = std::chrono::milliseconds(backpressure_timeout_ms);
+#endif
+
         // Validate downstream sliding-window parameters before creating resources
         for (const auto &spec : init_config->get_downstream_specs()) {
             if (spec.get_max_in_flight() <= 0) {
@@ -4559,7 +4567,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
 
 #if RDX_ENABLE_INTER_PROCESS
     //! Determine whether an out-of-process Keep downstream should transmit frames via POSIX SHM
-    static bool _should_use_posix_shm_for_external(const Downstream_t &ds) noexcept
+    static bool _should_use_posix_shm_for_external(const Downstream_t &ds)
     {
         const auto policy = ds.get_downstream_spec().get_inter_process_payload_policy();
         if (policy == InterProcessPayloadPolicy::RosSerialized) {
@@ -4568,7 +4576,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
         if (policy == InterProcessPayloadPolicy::SharedMemory) {
             return true;
         }
-        return shared_memory::PosixShmManager::instance().is_runtime_posix_shm_enabled();
+        return shared_memory::PosixShmManager::is_runtime_posix_shm_enabled();
     }
 
     //! Lazily pass the parent ROS node name once to PosixShmManager for descriptive slab names
@@ -4693,9 +4701,6 @@ class AsyncActionOutputPort : public IStartStopProtocol
         return false;
     }
 
-    //! Bounded backpressure wait budget when POSIX SHM slab slots are transiently saturated on
-    //! required NoDrop downstreams before falling back cleanly to inline RosSerialized DDS transport.
-    inline static constexpr std::chrono::milliseconds kPosixShmSlabBackpressureTimeout{2000};
     inline static constexpr std::chrono::milliseconds kPosixShmSlabBackpressurePollSlice{2};
     inline static constexpr std::chrono::milliseconds kPosixShmSlabBackpressureWarnThreshold{100};
     inline static constexpr std::chrono::milliseconds kPosixShmSlabBackpressureWarnInterval{500};
@@ -4713,6 +4718,8 @@ class AsyncActionOutputPort : public IStartStopProtocol
         if (out_fell_back_to_inline != nullptr) {
             *out_fell_back_to_inline = false;
         }
+        const auto timeout = m_posix_shm_backpressure_timeout;
+        wait_on_slab_full = wait_on_slab_full && timeout.count() > 0;
         _hint_posix_shm_node_name();
         bool waiting = false;
         bool warned = false;
@@ -4772,7 +4779,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 if (!waiting) {
                     waiting = true;
                     wait_start = now;
-                    deadline = now + kPosixShmSlabBackpressureTimeout;
+                    deadline = now + timeout;
                 }
                 ++retry_count;
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - wait_start);
@@ -4843,6 +4850,8 @@ class AsyncActionOutputPort : public IStartStopProtocol
         std::optional<TargetData_t> &out_target,
         std::vector<shared_memory::PosixShmFrameLease> &out_leases)
     {
+        const auto timeout = m_posix_shm_backpressure_timeout;
+        wait_on_slab_full = wait_on_slab_full && timeout.count() > 0;
         _hint_posix_shm_node_name();
         bool waiting = false;
         bool warned = false;
@@ -4886,7 +4895,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
                 if (!waiting) {
                     waiting = true;
                     wait_start = now;
-                    deadline = now + kPosixShmSlabBackpressureTimeout;
+                    deadline = now + timeout;
                 }
                 ++retry_count;
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - wait_start);
@@ -4921,6 +4930,7 @@ class AsyncActionOutputPort : public IStartStopProtocol
         }
     }
 
+    std::chrono::milliseconds m_posix_shm_backpressure_timeout{};
     mutable std::atomic<bool> m_posix_shm_name_hinted{false};
 #endif
 

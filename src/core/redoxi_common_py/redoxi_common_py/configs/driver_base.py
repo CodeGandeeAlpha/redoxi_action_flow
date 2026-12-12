@@ -29,6 +29,9 @@ from redoxi_common_py.configs.base_node import (
     BaseRosNodeInitConfig,
     BaseRosNodeRuntimeConfig,
     ModelConfig,
+    ModelDevice,
+    RdkModelOptions,
+    RdkTensorFormat,
 )
 
 # this is detection driver
@@ -168,7 +171,10 @@ _REEXPORTS = (
     InterProcessPayloadPolicy,
     JsonConvertible,
     ModelConfig,
+    ModelDevice,
     OutputPortConfig,
+    RdkModelOptions,
+    RdkTensorFormat,
     RedoxiTimeUnit,
     RetryPolicy,
 )

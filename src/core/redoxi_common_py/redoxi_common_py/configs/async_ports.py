@@ -61,6 +61,14 @@ def _validate_optional_strict_int(
     _validate_strict_int(_instance, attribute, value)
 
 
+def _validate_shm_backpressure_timeout(
+    instance: object, attribute: Attribute[int], value: int
+) -> None:
+    _validate_strict_int(instance, attribute, value)
+    if not 0 <= value <= 2**31 - 1:
+        raise ValueError(f"'{attribute.name}' must be from 0 through {2**31 - 1}, got {value}")
+
+
 @define(kw_only=True)
 class InputPortConfig(commonTypes.JsonConvertible):
     """Configuration for an asynchronous ROS 2 action input port.
@@ -205,12 +213,23 @@ class DownstreamSpec(commonTypes.JsonConvertible):
 
 @define(kw_only=True)
 class OutputPortConfig(commonTypes.JsonConvertible):
-    """Configuration for an asynchronous ROS 2 action output port."""
+    """Configuration for an asynchronous ROS 2 action output port.
+
+    Attributes
+    ----------
+    posix_shm_backpressure_timeout_ms : int
+        Maximum interruptible wait on a full POSIX SHM producer slab for
+        required NoDrop delivery, in milliseconds (default 2000). Zero skips
+        the wait and immediately allows inline fallback on saturation.
+    """
 
     _action_goal_type: str | None = field(default=None)
     downstream_specs: list[DownstreamSpec] = field(factory=list)
     num_buffer_requests: int = field(default=1)
     preserve_request_order: bool = field(default=True)
+    posix_shm_backpressure_timeout_ms: int = field(
+        default=2000, validator=_validate_shm_backpressure_timeout
+    )
     fallback_delivery_precondition: commonTypes.DeliveryPrecondition = field(
         default=commonTypes.DefaultSettings.delivery_precondition
     )

@@ -36,6 +36,8 @@ class REDOXI_VIDEO_READER_PUBLIC CpuVideoDecoder : public IVideoDecoder
     bool supports_codec(VideoCodecId codec) const noexcept override;
     int open(const DecoderOpenConfig &config, std::string *error_out = nullptr) override;
     bool is_open() const noexcept override;
+    /** @brief Inspect tuning consumed by the active decoder. */
+    EffectiveDecoderConfig effective_config() const override;
     int decode(const EncodedPacket &packet,
                std::vector<Nv12FrameHandle> &out_frames,
                std::string *error_out = nullptr) override;
@@ -72,6 +74,8 @@ class REDOXI_VIDEO_READER_PUBLIC CpuFrameScaler : public IFrameScaler
                    std::string *reason_out = nullptr) const noexcept override;
     int open(const ScalerOpenConfig &config, std::string *error_out = nullptr) override;
     bool is_open() const noexcept override;
+    /** @brief Inspect tuning consumed by the active scaler. */
+    EffectiveScalerConfig effective_config() const override;
     int scale(const Nv12FrameHandle &input,
               Nv12FrameHandle &output,
               std::string *error_out = nullptr) override;

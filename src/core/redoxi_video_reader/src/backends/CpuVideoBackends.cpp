@@ -334,6 +334,14 @@ bool CpuVideoDecoder::supports_codec(VideoCodecId codec) const noexcept
 int CpuVideoDecoder::open(const DecoderOpenConfig &config, std::string *error_out)
 {
     close();
+    if (const char *error = config.validation_error()) {
+        set_error(error_out, error);
+        return -1;
+    }
+    if (const char *error = cpu_decoder_options_error(config.codec, config)) {
+        set_error(error_out, error);
+        return -1;
+    }
     m_impl->config = config;
 
 #if RDX_HAVE_LIBAV
@@ -429,6 +437,19 @@ int CpuVideoDecoder::open(const DecoderOpenConfig &config, std::string *error_ou
 bool CpuVideoDecoder::is_open() const noexcept
 {
     return m_impl && m_impl->is_open;
+}
+
+EffectiveDecoderConfig CpuVideoDecoder::effective_config() const
+{
+    auto effective = IVideoDecoder::effective_config();
+    if (is_open()) {
+#if RDX_HAVE_LIBAV
+        effective.thread_count = m_impl->codec_ctx->thread_count;
+#else
+        effective.thread_count = 1;
+#endif
+    }
+    return effective;
 }
 
 int CpuVideoDecoder::decode(const EncodedPacket &packet,
@@ -605,6 +626,10 @@ bool CpuFrameScaler::can_scale(int in_width,
 
 int CpuFrameScaler::open(const ScalerOpenConfig &config, std::string *error_out)
 {
+    if (const char *error = config.validation_error()) {
+        set_error(error_out, error);
+        return -1;
+    }
     std::string reason;
     if (!can_scale(config.input_width, config.input_height, config.output_width, config.output_height, &reason)) {
         set_error(error_out, reason);
@@ -618,6 +643,16 @@ int CpuFrameScaler::open(const ScalerOpenConfig &config, std::string *error_out)
 bool CpuFrameScaler::is_open() const noexcept
 {
     return m_is_open;
+}
+
+EffectiveScalerConfig CpuFrameScaler::effective_config() const
+{
+    auto effective = IFrameScaler::effective_config();
+    if (is_open()) {
+        effective.input_size = cv::Size(m_config.input_width, m_config.input_height);
+        effective.output_size = cv::Size(m_config.output_width, m_config.output_height);
+    }
+    return effective;
 }
 
 int CpuFrameScaler::scale(const Nv12FrameHandle &input,

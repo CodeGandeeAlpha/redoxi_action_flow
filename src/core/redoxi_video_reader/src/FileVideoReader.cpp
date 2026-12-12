@@ -1,6 +1,5 @@
 #include <redoxi_video_reader/FileVideoReader.hpp>
 #include <redoxi_video_reader/backends/Nv12ColorConvert.hpp>
-#include <redoxi_video_reader/backends/VideoBackendLoader.hpp>
 #include <redoxi_video_reader/backends/VideoIngestPipeline.hpp>
 
 #include <algorithm>
@@ -151,7 +150,7 @@ struct FileVideoReader::Impl {
     {
         close_media();
 
-        if (init_cfg.video_url.empty()) {
+        if (init_cfg.video_url.find_first_not_of(" \t\r\n\f\v") == std::string::npos) {
             RDX_LOG_ERROR(owner, __func__, "{}", "FileVideoReader: video_url is empty");
             return -1;
         }
@@ -234,6 +233,8 @@ struct FileVideoReader::Impl {
         VideoIngestPipelineConfig pipe_cfg;
         pipe_cfg.decoder_mode = decoder_mode;
         pipe_cfg.scaler_mode = scaler_mode;
+        static_cast<DecoderOptions &>(pipe_cfg.decoder_config) = init_cfg.decoder_options;
+        pipe_cfg.scaler_options = init_cfg.scaler_options;
         pipe_cfg.output_image_size = rt_cfg.output_image_size;
         pipe_cfg.output_image_encoding = rt_cfg.output_image_encoding;
         pipe_cfg.use_decoder = true;
@@ -301,17 +302,16 @@ struct FileVideoReader::Impl {
         VideoIngestPipelineConfig pipe_cfg;
         pipe_cfg.decoder_mode = decoder_mode;
         pipe_cfg.scaler_mode = scaler_mode;
+        static_cast<DecoderOptions &>(pipe_cfg.decoder_config) = init_cfg.decoder_options;
+        pipe_cfg.scaler_options = init_cfg.scaler_options;
         pipe_cfg.output_image_size = rt_cfg.output_image_size;
         pipe_cfg.output_image_encoding = rt_cfg.output_image_encoding;
         pipe_cfg.use_decoder = false;
 
         if (decoder_mode == VideoBackendMode::RDK) {
-            std::string dec_err;
-            auto dec = VideoBackendLoader::instance().create_decoder(VideoBackendMode::RDK, VideoCodecId::H264, &dec_err);
-            if (!dec) {
-                RDX_LOG_ERROR(owner, __func__, "FileVideoReader: {}", dec_err);
-                return -1;
-            }
+            RDX_LOG_ERROR(owner, __func__, "{}",
+                          "FileVideoReader: decoder_backend=rdk requires libavformat demux support");
+            return -1;
         }
 
         std::string pipe_err;
@@ -380,7 +380,7 @@ struct FileVideoReader::Impl {
             if (start_us > 0 && f.pts_us < start_us) {
                 continue;
             }
-            if (end_us > 0 && f.pts_us > end_us) {
+            if (end_us >= 0 && f.pts_us > end_us) {
                 reached_end_time = true;
                 break;
             }
@@ -420,6 +420,11 @@ std::string FileVideoReader::get_active_scaler_name() const
     return m_file_impl ? m_file_impl->pipeline.active_scaler_name() : std::string();
 }
 
+EffectiveVideoBackendConfig FileVideoReader::get_effective_backend_config() const
+{
+    return m_file_impl ? m_file_impl->pipeline.effective_config() : EffectiveVideoBackendConfig{};
+}
+
 bool FileVideoReader::is_decoder_hardware() const noexcept
 {
     return m_file_impl ? m_file_impl->pipeline.is_decoder_hardware() : false;
@@ -451,6 +456,28 @@ int FileVideoReader::_open()
     auto runtime_config = std::dynamic_pointer_cast<RuntimeConfig_t>(m_runtime_config);
     if (!init_config || !runtime_config) {
         RDX_LOG_ERROR(this, __func__, "{}", "FileVideoReader: missing init or runtime configuration");
+        return -1;
+    }
+    if (const char *error = video_output_format_error(runtime_config->output_image_size,
+                                                       runtime_config->output_image_encoding)) {
+        RDX_LOG_ERROR(this, __func__, "FileVideoReader: {}", error);
+        return -1;
+    }
+    if (const char *error = init_config->decoder_options.validation_error()) {
+        RDX_LOG_ERROR(this, __func__, "FileVideoReader: {}", error);
+        return -1;
+    }
+    if (const char *error = init_config->scaler_options.validation_error()) {
+        RDX_LOG_ERROR(this, __func__, "FileVideoReader: {}", error);
+        return -1;
+    }
+    if (runtime_config->video_start_time.count() < 0) {
+        RDX_LOG_ERROR(this, __func__, "{}", "FileVideoReader: video_start_time must be non-negative");
+        return -1;
+    }
+    const auto end = runtime_config->video_end_time;
+    if (end.count() < -1 || (end.count() >= 0 && end < runtime_config->video_start_time)) {
+        RDX_LOG_ERROR(this, __func__, "{}", "FileVideoReader: video_end_time must be -1 or >= video_start_time");
         return -1;
     }
 
@@ -513,7 +540,7 @@ FileVideoReader::ReadFrameResult FileVideoReader::_read_frame(SourceData_t &sour
                                        runtime_config->video_start_time)
                                        .count()
                                  : 0;
-    const int64_t end_us = (runtime_config->video_end_time > RuntimeConfig_t::TimeUnit_t{0})
+    const int64_t end_us = (runtime_config->video_end_time >= RuntimeConfig_t::TimeUnit_t{0})
                                ? std::chrono::duration_cast<std::chrono::microseconds>(
                                      runtime_config->video_end_time)
                                      .count()
@@ -573,7 +600,7 @@ FileVideoReader::ReadFrameResult FileVideoReader::_read_frame(SourceData_t &sour
                         if (start_us > 0 && f.pts_us < start_us) {
                             continue;
                         }
-                        if (end_us > 0 && f.pts_us > end_us) {
+                        if (end_us >= 0 && f.pts_us > end_us) {
                             break;
                         }
                         m_file_impl->ready_frames.push_back(std::move(f));
@@ -661,7 +688,7 @@ FileVideoReader::ReadFrameResult FileVideoReader::_read_frame(SourceData_t &sour
         return ReadFrameResult::ERROR;
     }
 
-    if (end_us > 0) {
+    if (end_us >= 0) {
         const double current_ms = m_file_impl->cv_capture->get(cv::CAP_PROP_POS_MSEC);
         if (current_ms * 1000.0 > static_cast<double>(end_us)) {
             if (init_config->auto_replay) {

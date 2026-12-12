@@ -211,14 +211,12 @@ class REDOXI_SHARED_MEMORY_PUBLIC PosixShmManager
 
     /**
      * @brief Query whether daemonless POSIX shared memory is enabled at runtime.
-     * @details Returns false unconditionally when RDX_ENABLE_INTER_PROCESS == 0.
-     *          Otherwise dynamically inspects environment variables RDX_SHM_ENABLE and
-     *          RDX_SHM_SERVICE_TYPE: enabled by default, disabled if RDX_SHM_ENABLE is
-     *          "0"/"false"/"no"/"off" or RDX_SHM_SERVICE_TYPE is set to a non-posix_shm
-     *          value (such as "none", "inline", or "v6d").
+     * @details Reads the process snapshot, finalizing it on first use. Auto mode
+     *          uses SHM only when the build supports inter-process delivery.
      * @return True if Auto inter-process edges should use POSIX shared memory.
+     * @throws std::invalid_argument A first-use environment fallback is invalid.
      */
-    static bool is_runtime_posix_shm_enabled() noexcept;
+    static bool is_runtime_posix_shm_enabled();
 
     /**
      * @brief Convert an OpenCV matrix type (e.g. CV_8UC3) to its NumPy dtype string (e.g. "uint8").

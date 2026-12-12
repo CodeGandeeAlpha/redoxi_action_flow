@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <redoxi_basic_cpp/logging/ros_logging.hpp>
@@ -149,6 +151,7 @@ struct IpCameraVideoReader::Impl {
     mutable std::mutex state_mutex;
     std::string active_decoder_name;
     std::string active_scaler_name;
+    EffectiveVideoBackendConfig effective_backend_config;
     bool decoder_is_hardware{false};
     bool scaler_is_hardware{false};
     cv::Size runtime_output_size{-1, -1};
@@ -204,6 +207,7 @@ struct IpCameraVideoReader::Impl {
         active_scaler_name = pipe.active_scaler_name();
         decoder_is_hardware = pipe.is_decoder_hardware();
         scaler_is_hardware = pipe.is_scaler_hardware();
+        effective_backend_config = pipe.effective_config();
     }
 
     void clear_backend_status()
@@ -213,6 +217,7 @@ struct IpCameraVideoReader::Impl {
         active_scaler_name.clear();
         decoder_is_hardware = false;
         scaler_is_hardware = false;
+        effective_backend_config = {};
     }
 
     void push_live_frame(VideoIngestOutputFrame &&frame, int capacity, bool drop_stale)
@@ -258,8 +263,8 @@ struct IpCameraVideoReader::Impl {
 
 #if RDX_HAVE_LIBAV
         int consecutive_failures = 0;
-        int current_delay_ms = std::max(0, init_cfg.reconnect_initial_delay_ms);
-        const int max_delay_ms = std::max(current_delay_ms, init_cfg.reconnect_max_delay_ms);
+        int current_delay_ms = init_cfg.reconnect_initial_delay_ms;
+        const int max_delay_ms = init_cfg.reconnect_max_delay_ms;
         bool had_connected_once = false;
         bool is_reconnecting = false;
         int64_t monotonic_pts_floor_us = 0;
@@ -368,6 +373,8 @@ struct IpCameraVideoReader::Impl {
                         VideoIngestPipelineConfig pipe_cfg;
                         pipe_cfg.decoder_mode = decoder_mode;
                         pipe_cfg.scaler_mode = scaler_mode;
+                        static_cast<DecoderOptions &>(pipe_cfg.decoder_config) = init_cfg.decoder_options;
+                        pipe_cfg.scaler_options = init_cfg.scaler_options;
                         pipe_cfg.output_image_size = out_size;
                         pipe_cfg.output_image_encoding = out_enc;
                         pipe_cfg.use_decoder = true;
@@ -384,12 +391,19 @@ struct IpCameraVideoReader::Impl {
 
                         std::string pipe_err;
                         std::string pipe_warn;
-                        if (!bsf_ok || pipeline.open(pipe_cfg, &pipe_err, &pipe_warn) != 0) {
+                        const int pipe_ret = bsf_ok ? pipeline.open(pipe_cfg, &pipe_err, &pipe_warn) : -1;
+                        if (pipe_ret != 0) {
                             RDX_WARN_PRODUCTION(owner, __func__,
                                                 "IpCameraVideoReader: failed to open ingest pipeline for '{}': {}",
                                                 init_cfg.stream_url,
                                                 pipe_err.empty() ? "BSF initialization failed" : pipe_err);
                             cleanup_session();
+                            if (pipe_ret == -EINVAL) {
+                                RDX_LOG_ERROR(owner, __func__, "Invalid ingest configuration: {}", pipe_err);
+                                stream_exhausted.store(true, std::memory_order_release);
+                                queue_cv.notify_all();
+                                break;
+                            }
                         } else {
                             if (!pipe_warn.empty()) {
                                 RDX_WARN_PRODUCTION(owner, __func__, "IpCameraVideoReader: {}", pipe_warn);
@@ -425,6 +439,7 @@ struct IpCameraVideoReader::Impl {
                             bool has_base_pts = false;
                             int64_t base_pts_us = 0;
                             int64_t session_pkt_idx = 0;
+                            uint64_t scaler_config_revision = pipeline.scaler_config_revision();
                             std::vector<uint8_t> merged_pkt_buf;
 
                             auto dispatch_packet = [&](const AVPacket *pkt) -> bool {
@@ -482,6 +497,10 @@ struct IpCameraVideoReader::Impl {
                                                         init_cfg.stream_url, dec_err);
                                     return false;
                                 }
+                                if (scaler_config_revision != pipeline.scaler_config_revision()) {
+                                    scaler_config_revision = pipeline.scaler_config_revision();
+                                    update_backend_status(pipeline);
+                                }
 
                                 for (auto &f : produced) {
                                     if (!session_delivered_frame) {
@@ -492,7 +511,7 @@ struct IpCameraVideoReader::Impl {
                                         }
                                         had_connected_once = true;
                                         consecutive_failures = 0;
-                                        current_delay_ms = std::max(0, init_cfg.reconnect_initial_delay_ms);
+                                        current_delay_ms = init_cfg.reconnect_initial_delay_ms;
                                     }
                                     if (f.pts_us >= monotonic_pts_floor_us) {
                                         monotonic_pts_floor_us = f.pts_us + 1;
@@ -597,11 +616,8 @@ struct IpCameraVideoReader::Impl {
             if (!wait_backoff_ms(current_delay_ms)) {
                 break;
             }
-            if (current_delay_ms <= 0) {
-                current_delay_ms = std::min(max_delay_ms, 100);
-            } else {
-                current_delay_ms = std::min(max_delay_ms, current_delay_ms * 2);
-            }
+            current_delay_ms = static_cast<int>(
+                std::min<int64_t>(max_delay_ms, static_cast<int64_t>(current_delay_ms) * 2));
         }
 #else
         (void)owner;
@@ -652,6 +668,15 @@ std::string IpCameraVideoReader::get_active_scaler_name() const
     return m_ip_impl->active_scaler_name;
 }
 
+EffectiveVideoBackendConfig IpCameraVideoReader::get_effective_backend_config() const
+{
+    if (!m_ip_impl) {
+        return {};
+    }
+    std::lock_guard<std::mutex> lock(m_ip_impl->state_mutex);
+    return m_ip_impl->effective_backend_config;
+}
+
 bool IpCameraVideoReader::is_decoder_hardware() const noexcept
 {
     if (!m_ip_impl) {
@@ -698,8 +723,21 @@ int IpCameraVideoReader::_open()
         RDX_LOG_ERROR(this, __func__, "{}", "IpCameraVideoReader: missing init or runtime configuration");
         return -1;
     }
+    if (const char *error = video_output_format_error(runtime_config->output_image_size,
+                                                       runtime_config->output_image_encoding)) {
+        RDX_LOG_ERROR(this, __func__, "IpCameraVideoReader: {}", error);
+        return -1;
+    }
+    if (const char *error = init_config->decoder_options.validation_error()) {
+        RDX_LOG_ERROR(this, __func__, "IpCameraVideoReader: {}", error);
+        return -1;
+    }
+    if (const char *error = init_config->scaler_options.validation_error()) {
+        RDX_LOG_ERROR(this, __func__, "IpCameraVideoReader: {}", error);
+        return -1;
+    }
 
-    if (init_config->stream_url.empty()) {
+    if (init_config->stream_url.find_first_not_of(" \t\r\n\f\v") == std::string::npos) {
         RDX_LOG_ERROR(this, __func__, "{}", "IpCameraVideoReader: stream_url must not be empty");
         return -1;
     }
@@ -718,12 +756,20 @@ int IpCameraVideoReader::_open()
         return -1;
     }
 
-    if (init_config->connect_timeout_ms <= 0 || init_config->read_timeout_ms <= 0 ||
-        init_config->live_queue_capacity < 1 || init_config->reconnect_initial_delay_ms < 0 ||
-        init_config->reconnect_max_delay_ms < init_config->reconnect_initial_delay_ms ||
-        init_config->max_reconnect_attempts < 0) {
-        RDX_LOG_ERROR(this, __func__, "{}", "IpCameraVideoReader: invalid timeout, queue, or reconnect parameter");
-        return -1;
+    const std::pair<bool, const char *> invalid_fields[] = {
+        {init_config->connect_timeout_ms <= 0, "connect_timeout_ms must be positive"},
+        {init_config->read_timeout_ms <= 0, "read_timeout_ms must be positive"},
+        {init_config->live_queue_capacity < 1, "live_queue_capacity must be positive"},
+        {init_config->reconnect_initial_delay_ms <= 0, "reconnect_initial_delay_ms must be positive"},
+        {init_config->reconnect_max_delay_ms < init_config->reconnect_initial_delay_ms,
+         "reconnect_max_delay_ms must be >= reconnect_initial_delay_ms"},
+        {init_config->max_reconnect_attempts < 0, "max_reconnect_attempts must be non-negative"},
+    };
+    for (const auto &[invalid, message] : invalid_fields) {
+        if (invalid) {
+            RDX_LOG_ERROR(this, __func__, "IpCameraVideoReader: {}", message);
+            return -1;
+        }
     }
 
     if (!m_ip_impl) {

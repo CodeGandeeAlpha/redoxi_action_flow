@@ -2,6 +2,8 @@
 #include <redoxi_video_reader/backends/Nv12ColorConvert.hpp>
 #include <redoxi_video_reader/backends/VideoBackendLoader.hpp>
 
+#include <cerrno>
+
 #include <sensor_msgs/image_encodings.hpp>
 
 #include <redoxi_basic_cpp/logging/ros_logging.hpp>
@@ -31,13 +33,6 @@ void append_msg(std::string *out, const std::string &msg)
     *out += msg;
 }
 
-bool is_supported_output_encoding(const std::string &encoding) noexcept
-{
-    return encoding == sensor_msgs::image_encodings::BGR8 ||
-           encoding == sensor_msgs::image_encodings::RGB8 ||
-           encoding == sensor_msgs::image_encodings::MONO8;
-}
-
 } // namespace
 
 VideoIngestPipeline::~VideoIngestPipeline() noexcept
@@ -51,11 +46,17 @@ int VideoIngestPipeline::open(const VideoIngestPipelineConfig &config,
 {
     close();
 
-    if (!is_supported_output_encoding(config.output_image_encoding)) {
-        set_msg(error_out,
-                "VideoIngestPipeline: unsupported output_image_encoding '" +
-                    config.output_image_encoding + "' (expected bgr8, rgb8, or mono8)");
-        return -1;
+    if (const char *error = config.decoder_config.validation_error()) {
+        set_msg(error_out, error);
+        return -EINVAL;
+    }
+    if (const char *error = config.scaler_options.validation_error()) {
+        set_msg(error_out, error);
+        return -EINVAL;
+    }
+    if (const char *error = video_output_format_error(config.output_image_size, config.output_image_encoding)) {
+        set_msg(error_out, error);
+        return -EINVAL;
     }
 
     m_config = config;
@@ -83,9 +84,20 @@ int VideoIngestPipeline::open(const VideoIngestPipelineConfig &config,
         }
         append_msg(warning_out, dec_warn);
 
+        const char *cpu_error = cpu_decoder_options_error(config.decoder_config.codec, config.decoder_config);
+        if (!m_decoder->is_hardware() && cpu_error != nullptr) {
+            set_msg(error_out, cpu_error);
+            close();
+            return -EINVAL;
+        }
         std::string open_err;
         if (m_decoder->open(config.decoder_config, &open_err) != 0) {
             if (config.decoder_mode == VideoBackendMode::AUTO && m_decoder->is_hardware()) {
+                if (cpu_error != nullptr) {
+                    set_msg(error_out, cpu_error);
+                    close();
+                    return -EINVAL;
+                }
                 append_msg(warning_out,
                            "Hardware decoder '" + m_decoder->backend_name() +
                                "' failed to open (" + open_err + "); falling back to CPU decoder");
@@ -108,15 +120,58 @@ int VideoIngestPipeline::open(const VideoIngestPipelineConfig &config,
         }
     }
 
+    if (m_decoder) {
+        const auto applied = m_decoder->effective_config();
+        {
+            std::lock_guard<std::mutex> lock(m_effective_mutex);
+            m_effective_config.decoder = applied;
+        }
+        if (applied.input_buffer_count && applied.output_buffer_count && applied.dequeue_timeout_ms) {
+            RDX_INFO_PRODUCTION(nullptr, __func__,
+                                "Decoder {}: input_buffer_count={}, output_buffer_count={}, dequeue_timeout_ms={}; thread_count inapplicable",
+                                applied.backend, *applied.input_buffer_count, *applied.output_buffer_count,
+                                *applied.dequeue_timeout_ms);
+        } else if (applied.thread_count.has_value()) {
+            RDX_INFO_PRODUCTION(nullptr, __func__,
+                                "Decoder {}: thread_count={}; RDK buffer counts and dequeue_timeout_ms inapplicable",
+                                applied.backend, *applied.thread_count);
+        }
+    } else {
+        RDX_INFO_PRODUCTION(nullptr, __func__, "{}", "Ingest decoder bypassed; decoder_options inapplicable");
+    }
     m_is_open = true;
     return 0;
+}
+
+void VideoIngestPipeline::_set_effective_scaler_config(IFrameScaler &scaler)
+{
+    const auto applied = scaler.effective_config();
+    {
+        std::lock_guard<std::mutex> lock(m_effective_mutex);
+        m_effective_config.scaler = applied;
+    }
+    m_last_scaler = &scaler;
+    ++m_scaler_config_revision;
+    if (applied.options.has_value()) {
+        const auto &options = *applied.options;
+        RDX_INFO_PRODUCTION(nullptr, __func__,
+                            "Scaler {}: {}x{} -> {}x{}, output_buffer_count={}, timeout_ms={}, output_cached={}",
+                            applied.backend, applied.input_size.width, applied.input_size.height,
+                            applied.output_size.width, applied.output_size.height,
+                            options.output_buffer_count, options.timeout_ms, options.output_cached);
+    } else {
+        RDX_INFO_PRODUCTION(nullptr, __func__,
+                            "Scaler {}: {}x{} -> {}x{}; RDK scaler_options inapplicable",
+                            applied.backend, applied.input_size.width, applied.input_size.height,
+                            applied.output_size.width, applied.output_size.height);
+    }
 }
 
 void VideoIngestPipeline::set_output_format(const cv::Size &output_image_size,
                                             const std::string &output_image_encoding)
 {
-    m_config.output_image_size = output_image_size;
-    if (is_supported_output_encoding(output_image_encoding)) {
+    if (video_output_format_error(output_image_size, output_image_encoding) == nullptr) {
+        m_config.output_image_size = output_image_size;
         m_config.output_image_encoding = output_image_encoding;
     }
 }
@@ -131,22 +186,24 @@ int VideoIngestPipeline::_ensure_scaler_for_geometry(int in_width,
     selected_scaler = nullptr;
     const cv::Size in_size(in_width, in_height);
     const cv::Size out_size(out_width, out_height);
+    ScalerOpenConfig sc_cfg;
+    static_cast<ScalerOptions &>(sc_cfg) = m_config.scaler_options;
+    sc_cfg.input_width = in_width;
+    sc_cfg.input_height = in_height;
+    sc_cfg.output_width = out_width;
+    sc_cfg.output_height = out_height;
 
     if (m_primary_scaler && m_primary_scaler->is_hardware()) {
         std::string decline_reason;
         if (m_primary_scaler->can_scale(in_width, in_height, out_width, out_height, &decline_reason)) {
             if (!m_primary_scaler->is_open() || m_hw_scaler_in_size != in_size || m_hw_scaler_out_size != out_size) {
                 m_primary_scaler->close();
-                ScalerOpenConfig sc_cfg;
-                sc_cfg.input_width = in_width;
-                sc_cfg.input_height = in_height;
-                sc_cfg.output_width = out_width;
-                sc_cfg.output_height = out_height;
                 std::string open_err;
                 if (m_primary_scaler->open(sc_cfg, &open_err) == 0) {
                     m_hw_scaler_in_size = in_size;
                     m_hw_scaler_out_size = out_size;
                     selected_scaler = m_primary_scaler.get();
+                    _set_effective_scaler_config(*selected_scaler);
                     return 0;
                 }
                 if (m_config.scaler_mode == VideoBackendMode::RDK) {
@@ -166,6 +223,9 @@ int VideoIngestPipeline::_ensure_scaler_for_geometry(int in_width,
                 }
             } else {
                 selected_scaler = m_primary_scaler.get();
+                if (m_last_scaler != selected_scaler) {
+                    _set_effective_scaler_config(*selected_scaler);
+                }
                 return 0;
             }
         } else {
@@ -190,16 +250,14 @@ int VideoIngestPipeline::_ensure_scaler_for_geometry(int in_width,
 
     if (!sw_scaler->is_open() || m_cpu_scaler_in_size != in_size || m_cpu_scaler_out_size != out_size) {
         sw_scaler->close();
-        ScalerOpenConfig sc_cfg;
-        sc_cfg.input_width = in_width;
-        sc_cfg.input_height = in_height;
-        sc_cfg.output_width = out_width;
-        sc_cfg.output_height = out_height;
         if (sw_scaler->open(sc_cfg, error_out) != 0) {
             return -1;
         }
         m_cpu_scaler_in_size = in_size;
         m_cpu_scaler_out_size = out_size;
+        _set_effective_scaler_config(*sw_scaler);
+    } else if (m_last_scaler != sw_scaler) {
+        _set_effective_scaler_config(*sw_scaler);
     }
 
     selected_scaler = sw_scaler;
@@ -401,6 +459,11 @@ int VideoIngestPipeline::process_yuyv_frame(const uint8_t *yuyv_data,
 
 void VideoIngestPipeline::close() noexcept
 {
+    {
+        std::lock_guard<std::mutex> lock(m_effective_mutex);
+        m_effective_config = {};
+    }
+    m_last_scaler = nullptr;
     if (m_decoder) {
         m_decoder->close();
         m_decoder.reset();
@@ -423,6 +486,12 @@ void VideoIngestPipeline::close() noexcept
     m_hw_scaled_frame_count = 0;
     m_sw_scaled_frame_count = 0;
     m_is_open = false;
+}
+
+EffectiveVideoBackendConfig VideoIngestPipeline::effective_config() const
+{
+    std::lock_guard<std::mutex> lock(m_effective_mutex);
+    return m_effective_config;
 }
 
 std::string VideoIngestPipeline::active_decoder_name() const

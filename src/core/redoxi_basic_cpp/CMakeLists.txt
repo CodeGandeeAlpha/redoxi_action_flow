@@ -27,8 +27,9 @@ find_package(fmt REQUIRED)
 # further dependencies manually.
 # find_package(<dependency> REQUIRED)
 
-add_library(redoxi_basic_cpp
+add_library(redoxi_basic_cpp SHARED
   src/redoxi_basic_cpp.cpp
+  src/configs/process_resources.cpp
   src/logging/utils.cpp
   src/perf/perf_profiler.cpp
 )

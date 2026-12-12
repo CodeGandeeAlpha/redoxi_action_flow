@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <chrono>
@@ -14,6 +15,7 @@
 
 #include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 #include <redoxi_basic_cpp/interops/json_struct_conversion.hpp>
+#include <redoxi_basic_cpp/interops/strict_json_int.hpp>
 #include <redoxi_basic_cpp/logging/utils.hpp>
 #include <redoxi_common_nodes/async_action_port/output_port_concepts.hpp>
 #include <redoxi_public_msgs/action/process_frame.hpp>
@@ -1242,6 +1244,18 @@ class DefaultInitConfig
         return this->preserve_request_order;
     }
 
+    /** @brief Return the required-delivery slab wait budget in milliseconds. */
+    virtual int get_posix_shm_backpressure_timeout_ms() const
+    {
+        return posix_shm_backpressure_timeout_ms.value;
+    }
+
+    /** @brief Set the required-delivery slab wait budget in milliseconds. */
+    virtual void set_posix_shm_backpressure_timeout_ms(int timeout_ms)
+    {
+        posix_shm_backpressure_timeout_ms.value = timeout_ms;
+    }
+
     //! Set downstream specs
     virtual void set_downstream_specs(const std::vector<DownstreamSpec_t> &specs)
     {
@@ -1355,6 +1369,7 @@ class DefaultInitConfig
 
     int num_buffer_requests{1};
     bool preserve_request_order{true};
+    StrictJsonInt<0, std::numeric_limits<int>::max()> posix_shm_backpressure_timeout_ms{2000};
     DeliveryPrecondition fallback_delivery_precondition{DeliveryPrecondition::DontCare};
     std::string _action_goal_type = rosidl_generator_traits::name<typename DownstreamSpec_t::ActionType_t::Goal>();
 
@@ -1363,6 +1378,7 @@ class DefaultInitConfig
               JS_MEMBER(downstream_specs),
               JS_MEMBER(num_buffer_requests),
               JS_MEMBER(preserve_request_order),
+              JS_MEMBER(posix_shm_backpressure_timeout_ms),
               JS_MEMBER(fallback_delivery_precondition),
               JS_MEMBER(data_topic_for_source_data),
               JS_MEMBER(data_topic_for_target_data),

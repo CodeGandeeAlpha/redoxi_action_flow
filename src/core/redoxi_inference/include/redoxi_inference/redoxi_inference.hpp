@@ -39,6 +39,15 @@ constexpr const char *DeviceSerialNumber = "device_serial_number";
 constexpr const char *DeviceIndex = "device_index";
 } // namespace common_config_keys
 
+/** @brief Key-value interface between model wrappers and the RDK plugin. */
+namespace rdk_config
+{
+constexpr const char *ModelName = "model_name";
+constexpr const char *TaskTimeoutMs = "task_timeout_ms";
+constexpr const char *TensorFormat = "tensor_format";
+constexpr int64_t DefaultTaskTimeoutMs = 10000;
+} // namespace rdk_config
+
 struct DeviceInfo {
     // the type of the device, such as "cuda", "cpu", "rknpu", "mps", ...
     std::string device_type;

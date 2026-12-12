@@ -70,6 +70,16 @@ class REDOXI_VIDEO_READER_PUBLIC IVideoDecoder
      */
     virtual bool is_open() const noexcept = 0;
 
+    /** @brief Inspect the settings consumed by the active decoder. */
+    virtual EffectiveDecoderConfig effective_config() const
+    {
+        EffectiveDecoderConfig config;
+        if (is_open()) {
+            config.backend = backend_name();
+        }
+        return config;
+    }
+
     /**
      * @brief Submit one compressed packet and append decoded NV12 frames to @p out_frames.
      *

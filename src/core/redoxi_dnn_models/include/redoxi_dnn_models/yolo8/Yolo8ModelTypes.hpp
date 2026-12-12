@@ -3,13 +3,57 @@
 #include <redoxi_dnn_models/redoxi_dnn_models.hpp>
 #include <redoxi_inference/default_impl.hpp>
 #include <json_struct/json_struct.h>
+#include <charconv>
+#include <limits>
 #include <optional>
+#include <stdexcept>
+#include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace redoxi_works::inference::yolo8
 {
 
+/** @brief Backend-specific settings forwarded to the RDK runtime. */
+struct RdkModelOptions {
+    std::string model_name;
+    int64_t task_timeout_ms = rdk_config::DefaultTaskTimeoutMs;
+    std::string tensor_format = "nchw";
+
+    /** @brief Check the SDK wait range and feature-map interpretations. */
+    void validate() const
+    {
+        if (task_timeout_ms < 1 || task_timeout_ms > std::numeric_limits<int32_t>::max()) {
+            throw std::invalid_argument("rdk.task_timeout_ms must be in [1, 2147483647]");
+        }
+        if (tensor_format != "nchw" && tensor_format != "nhwc") {
+            throw std::invalid_argument("rdk.tensor_format must be 'nchw' or 'nhwc'");
+        }
+    }
+
+    /** @brief Compare all RDK settings. */
+    bool operator==(const RdkModelOptions &other) const
+    {
+        return values() == other.values();
+    }
+
+    /** @brief Order configurations by model name, timeout, then tensor format. */
+    bool operator<(const RdkModelOptions &other) const
+    {
+        return values() < other.values();
+    }
+
+    JS_OBJECT(JS_MEMBER(model_name), JS_MEMBER(task_timeout_ms), JS_MEMBER(tensor_format));
+
+  private:
+    std::tuple<const std::string &, const int64_t &, const std::string &> values() const
+    {
+        return std::tie(model_name, task_timeout_ms, tensor_format);
+    }
+};
+
+/** @brief Initialization configuration for a YOLO model wrapper. */
 class Yolo8ModelConfig : public defaults::DefaultKeyValueStore
 {
   public:
@@ -23,6 +67,7 @@ class Yolo8ModelConfig : public defaults::DefaultKeyValueStore
     };
 
   public:
+    /** @brief Register the wrapper's scalar keys with their default values. */
     Yolo8ModelConfig()
     {
         register_key(KeyInfo{AcceptableKeys::ModelPath,
@@ -36,25 +81,66 @@ class Yolo8ModelConfig : public defaults::DefaultKeyValueStore
                      &m_device_index);
     }
 
-    // compare two Yolo8ModelConfig objects
-    bool operator==(const Yolo8ModelConfig &other) const
+    /** @brief Copy options while binding key lookups to this object's own storage. */
+    Yolo8ModelConfig(const Yolo8ModelConfig &other)
+        : Yolo8ModelConfig()
     {
-        return m_model_path == other.m_model_path &&
-               m_device_type == other.m_device_type &&
-               m_device_index == other.m_device_index;
+        *this = other;
     }
 
-    //! Compare operator for use in maps/sets
+    /** @brief Replace configuration values without copying the key-store pointers. */
+    Yolo8ModelConfig &operator=(const Yolo8ModelConfig &other)
+    {
+        m_model_path = other.m_model_path;
+        m_device_type = other.m_device_type;
+        m_device_index = other.m_device_index;
+        rdk = other.rdk;
+        return *this;
+    }
+
+    /** @brief Compare the complete wrapper and backend configuration. */
+    bool operator==(const Yolo8ModelConfig &other) const
+    {
+        return std::tie(m_model_path, m_device_type, m_device_index, rdk) ==
+               std::tie(other.m_model_path, other.m_device_type, other.m_device_index, other.rdk);
+    }
+
+    /** @brief Order complete configurations for associative containers. */
     bool operator<(const Yolo8ModelConfig &other) const
     {
-        if (m_model_path != other.m_model_path) {
-            return m_model_path < other.m_model_path;
-        }
-        if (m_device_type != other.m_device_type) {
-            return m_device_type < other.m_device_type;
-        }
-        return m_device_index < other.m_device_index;
+        return std::tie(m_model_path, m_device_type, m_device_index, rdk) <
+               std::tie(other.m_model_path, other.m_device_type, other.m_device_index, other.rdk);
     }
+
+    /** @brief Reject unsupported device routes, indices, and option combinations. */
+    void validate() const
+    {
+        using namespace common_device_types;
+        if (m_device_type != RDK && m_device_type != CPU && m_device_type != CUDA &&
+            m_device_type != RKNPU && m_device_type != MPS) {
+            throw std::invalid_argument("Unsupported device_type: " + m_device_type);
+        }
+        if (rdk && m_device_type != RDK) {
+            throw std::invalid_argument("rdk options require device_type='rdk'");
+        }
+        if (m_device_type == RKNPU) {
+            if (m_device_index < -2 || m_device_index > 2) {
+                throw std::invalid_argument("device_index must be in [-2, 2] for device_type='rknpu'");
+            }
+        } else if (m_device_type == CUDA) {
+            if (m_device_index < 0 || m_device_index > std::numeric_limits<int32_t>::max()) {
+                throw std::invalid_argument("device_index must be in [0, 2147483647] for device_type='cuda'");
+            }
+        } else if (m_device_index != 0) {
+            throw std::invalid_argument("device_index must be 0 for device_type='" + m_device_type + "'");
+        }
+        if (rdk) {
+            rdk->validate();
+        }
+    }
+
+    /** @brief Options explicitly supplied for RDK, if any. */
+    std::optional<RdkModelOptions> rdk;
 
   protected:
     std::string m_model_path;
@@ -64,7 +150,8 @@ class Yolo8ModelConfig : public defaults::DefaultKeyValueStore
   public:
     JS_OBJECT(JS_MEMBER_WITH_NAME(m_model_path, "model_path"),
               JS_MEMBER_WITH_NAME(m_device_type, "device_type"),
-              JS_MEMBER_WITH_NAME(m_device_index, "device_index"));
+              JS_MEMBER_WITH_NAME(m_device_index, "device_index"),
+              JS_MEMBER(rdk));
 };
 
 class PostprocessorConfig
@@ -96,3 +183,128 @@ class PostprocessorConfig
 };
 
 } // namespace redoxi_works::inference::yolo8
+
+namespace JS
+{
+namespace detail
+{
+struct ModelConfigSerializerTag;
+
+// json_struct's scalar handlers can coerce numeric strings and fractions.
+inline Error read_model_field(ParseContext &context, std::string &value)
+{
+    if (context.token.value_type != Type::String) {
+        return Error::IllegalPropertyType;
+    }
+    return TypeHandler<std::string>::to(value, context);
+}
+
+inline Error read_model_field(ParseContext &context, int64_t &value)
+{
+    if (context.token.value_type != Type::Number) {
+        return Error::IllegalPropertyType;
+    }
+    const char *begin = context.token.value.data;
+    const char *end = begin + context.token.value.size;
+    const auto [parsed_end, error] = std::from_chars(begin, end, value);
+    return error == std::errc{} && parsed_end == end ? Error::NoError : Error::FailedToParseInt;
+}
+
+template <typename Config, typename ReadField>
+Error read_model_object(Config &config, ParseContext &context,
+                        std::string_view prefix, ReadField read_field)
+{
+    if (context.token.value_type != Type::ObjectStart) {
+        return context.tokenizer.updateErrorContext(Error::ExpectedObjectStart, std::string(prefix));
+    }
+    for (auto error = context.nextToken(); error == Error::NoError; error = context.nextToken()) {
+        if (context.token.value_type == Type::ObjectEnd) {
+            try {
+                config.validate();
+            } catch (const std::invalid_argument &failure) {
+                return context.tokenizer.updateErrorContext(Error::IllegalDataValue, failure.what());
+            }
+            return Error::NoError;
+        }
+        const std::string_view name(context.token.name.data, context.token.name.size);
+        const auto field_error = read_field(name);
+        if (field_error != Error::NoError) {
+            if (context.tokenizer.errorContext().error != Error::NoError) {
+                return field_error;
+            }
+            return context.tokenizer.updateErrorContext(field_error, std::string(prefix) + std::string(name));
+        }
+    }
+    return context.error;
+}
+} // namespace detail
+
+/** @brief Strict parser for the nested RDK backend option group. */
+template <>
+struct TypeHandler<redoxi_works::inference::yolo8::RdkModelOptions>
+    : TypeHandler<redoxi_works::inference::yolo8::RdkModelOptions, detail::ModelConfigSerializerTag> {
+    using Config = redoxi_works::inference::yolo8::RdkModelOptions;
+
+    /** @brief Parse and validate known option fields without scalar coercion. */
+    static Error to(Config &config, ParseContext &context)
+    {
+        using namespace redoxi_works::inference::rdk_config;
+        return detail::read_model_object(config, context, "rdk.", [&](std::string_view name) {
+            if (name == ModelName) {
+                return detail::read_model_field(context, config.model_name);
+            }
+            if (name == TaskTimeoutMs) {
+                return detail::read_model_field(context, config.task_timeout_ms);
+            }
+            if (name == TensorFormat) {
+                return detail::read_model_field(context, config.tensor_format);
+            }
+            return Error::IllegalPropertyName;
+        });
+    }
+};
+
+/** @brief Strict parser for a YOLO model initialization object. */
+template <>
+struct TypeHandler<redoxi_works::inference::yolo8::Yolo8ModelConfig>
+    : TypeHandler<redoxi_works::inference::yolo8::Yolo8ModelConfig, detail::ModelConfigSerializerTag> {
+    using Config = redoxi_works::inference::yolo8::Yolo8ModelConfig;
+
+    /** @brief Parse and validate model routing and backend options transactionally. */
+    static Error to(Config &config, ParseContext &context)
+    {
+        using Keys = Config::AcceptableKeys;
+        Config parsed;
+        const auto result = detail::read_model_object(parsed, context, "model_configs.", [&](std::string_view name) {
+            if (name == Keys::ModelPath || name == Keys::DeviceType) {
+                std::string value;
+                const auto error = detail::read_model_field(context, value);
+                if (error == Error::NoError) {
+                    parsed.set_string(std::string(name), value);
+                }
+                return error;
+            }
+            if (name == Keys::DeviceIndex) {
+                int64_t value = 0;
+                const auto error = detail::read_model_field(context, value);
+                if (error == Error::NoError) {
+                    parsed.set_int(Keys::DeviceIndex, value);
+                }
+                return error;
+            }
+            if (name == "rdk") {
+                if (context.token.value_type == Type::Null) {
+                    parsed.rdk.reset();
+                    return Error::NoError;
+                }
+                return TypeHandler<redoxi_works::inference::yolo8::RdkModelOptions>::to(parsed.rdk.emplace(), context);
+            }
+            return Error::IllegalPropertyName;
+        });
+        if (result == Error::NoError) {
+            config = parsed;
+        }
+        return result;
+    }
+};
+} // namespace JS

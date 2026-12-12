@@ -1,5 +1,6 @@
 #include <redoxi_common_cpp/_pch.hpp>
 
+#include <redoxi_basic_cpp/configs/process_resources.hpp>
 #include <redoxi_common_cpp/inproc/InProcFramePool.hpp>
 
 #if RDX_ENABLE_INTRA_PROCESS
@@ -19,9 +20,11 @@ namespace redoxi_works::inproc
 {
 
 struct InProcFramePool::PoolState {
+    explicit PoolState(std::size_t cache_cap) : max_cached_per_bucket(cache_cap) {}
+
     mutable std::mutex mutex;
     std::unordered_map<std::size_t, std::vector<void *>> buckets;
-    std::size_t max_cached_per_bucket{InProcFramePool::kDefaultMaxCachedPerBucket};
+    std::size_t max_cached_per_bucket;
     InProcFramePoolStats stats{};
     std::atomic<bool> shutting_down{false};
 
@@ -283,7 +286,7 @@ InProcFramePool &InProcFramePool::instance()
 }
 
 InProcFramePool::InProcFramePool()
-    : m_state(std::make_shared<PoolState>()),
+    : m_state(std::make_shared<PoolState>(get_process_resources().inproc_max_cached_per_bucket)),
       m_allocator(std::make_shared<PooledMatAllocator>(m_state))
 {
 }

@@ -71,9 +71,10 @@ class REDOXI_COMMON_CPP_PUBLIC InProcFramePool
     cv::Mat acquire_mat(cv::Size size, int type);
 
     /**
-     * @brief Configure the maximum number of idle buffers retained per capacity bucket.
+     * @brief Override the active pool cap for low-level allocator tests.
      * @details Immediately trims any existing buckets exceeding the new cap and frees excess
      *          buffers back to the OS outside the internal pool lock. Setting 0 disables caching.
+     *          Production code initializes the cap once through process_resources.
      * @param max_cached Maximum cached buffers retained per bucket.
      */
     void set_max_cached_per_bucket(std::size_t max_cached);

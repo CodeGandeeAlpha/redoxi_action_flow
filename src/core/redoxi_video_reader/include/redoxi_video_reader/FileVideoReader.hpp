@@ -6,6 +6,7 @@
 #include <string>
 
 #include <redoxi_video_reader/backends/VideoCodecTypes.hpp>
+#include <redoxi_video_reader/base/VideoReaderBackendOptions.hpp>
 #include <redoxi_video_reader/base/VideoReaderBase.hpp>
 #include <redoxi_video_reader/visibility_control.h>
 
@@ -28,6 +29,19 @@ struct InitConfig : public RedoxiVideoReaderBase::InitConfig_t {
     //! Frame scaler backend selection policy ("auto", "rdk", or "cpu").
     std::string scaler_backend = "auto";
 
+    //! Optional decoder tuning, independent of stream metadata.
+    DecoderOptions decoder_options;
+
+    //! Optional scaler tuning, independent of negotiated geometry.
+    ScalerOptions scaler_options;
+
+    /** @brief Parse source-specific settings from the node's JSON parameter. */
+    static void parse_from_node_parameters(InitConfig *config, const common_nodes::BaseRosNode *node)
+    {
+        validate_video_reader_node_json(node->get_json_parameters(), VideoReaderSource::File);
+        RedoxiVideoReaderBase::InitConfig_t::parse_from_node_parameters(config, node);
+    }
+
     //! When true, reopen cleanly from video_start_time after draining EOF instead of stopping.
     bool auto_replay = false;
 
@@ -35,6 +49,8 @@ struct InitConfig : public RedoxiVideoReaderBase::InitConfig_t {
         JS_SUPER(RedoxiVideoReaderBase::InitConfig_t),
         JS_MEMBER(video_url),
         JS_MEMBER(decoder_backend),
+        JS_MEMBER(decoder_options),
+        JS_MEMBER(scaler_options),
         JS_MEMBER(scaler_backend),
         JS_MEMBER(auto_replay));
 };
@@ -46,7 +62,7 @@ struct RuntimeConfig : public RedoxiVideoReaderBase::RuntimeConfig_t {
     //! Start playback timestamp in default time unit (microseconds); <= 0 starts from beginning.
     TimeUnit_t video_start_time{0};
 
-    //! Stop playback timestamp in default time unit (microseconds); <= 0 disables end cutoff.
+    //! Stop playback timestamp in default time unit (microseconds); -1 disables end cutoff.
     TimeUnit_t video_end_time{-1};
 
     JS_OBJECT_WITH_SUPER(
@@ -84,6 +100,9 @@ class REDOXI_VIDEO_READER_PUBLIC FileVideoReader : public RedoxiVideoReaderBase
 
     /** @brief Return the active primary scaler backend identifier (empty if closed). */
     std::string get_active_scaler_name() const;
+
+    /** @brief Inspect the tuning applied by the reader's latest decoder and scaler opens. */
+    EffectiveVideoBackendConfig get_effective_backend_config() const;
 
     /** @brief Return true when the active decoder is hardware-accelerated. */
     bool is_decoder_hardware() const noexcept;

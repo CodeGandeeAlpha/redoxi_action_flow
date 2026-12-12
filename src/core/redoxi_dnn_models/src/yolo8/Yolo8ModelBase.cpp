@@ -59,9 +59,10 @@ int Yolo8ModelBase::open(KeyValueStore::Ptr params)
     // Open the model with provided parameters
     auto _params = std::dynamic_pointer_cast<InitConfig_t>(params);
     if (!_params) {
-        RDX_RAISE_ERROR("Invalid parameters, expected Yolo8PoseModelConfig, got {}",
-                        typeid(params.get()).name());
+        RDX_RAISE_ERROR("Invalid parameters, expected Yolo8ModelConfig");
     }
+    _params->validate();
+    validate_model_config(*_params);
 
     // Get model parameters
     std::string model_path, device_type;
@@ -72,19 +73,14 @@ int Yolo8ModelBase::open(KeyValueStore::Ptr params)
     RDX_INFO_DEV(nullptr, __func__, "Opening model from {}, device type {}, device index {}",
                  model_path, device_type, device_index);
 
-    // check if the model file exists
-    if (!fs::exists(model_path)) {
-        RDX_RAISE_ERROR("[f={}()] Model file does not exist: {}", __func__, model_path);
-        return -1;
-    }
-
     // Select the runtime explicitly; unknown devices must not fall back to ONNX.
+    const bool use_rdk = device_type == common_device_types::RDK;
     std::string plugin_name;
     std::string extension;
     if (device_type == common_device_types::RKNPU) {
         plugin_name = "redoxi_works::inference::rknn::RknnModelInference";
         extension = ".rknn";
-    } else if (device_type == common_device_types::RDK) {
+    } else if (use_rdk) {
         plugin_name = "redoxi_works::inference::rdk::RdkModelInference";
         extension = ".hbm";
     } else if (device_type == common_device_types::CPU ||
@@ -93,11 +89,14 @@ int Yolo8ModelBase::open(KeyValueStore::Ptr params)
         plugin_name = "redoxi_works::inference::onnx::OnnxModelInference";
         extension = ".onnx";
     } else {
-        RDX_RAISE_ERROR("Unsupported inference device: {}", device_type);
+        RDX_RAISE_ERROR("Unsupported model device_type: {}", device_type);
     }
     if (fs::path(model_path).extension() != extension) {
-        RDX_RAISE_ERROR("Invalid model extension for device {}: expected {}, got {}",
+        RDX_RAISE_ERROR("Invalid model_path extension for device_type {}: expected {}, got {}",
                         device_type, extension, model_path);
+    }
+    if (!fs::is_regular_file(model_path)) {
+        RDX_RAISE_ERROR("model_path is not an existing file: {}", model_path);
     }
     auto model = m_impl->loader.createSharedInstance(plugin_name);
 
@@ -110,6 +109,18 @@ int Yolo8ModelBase::open(KeyValueStore::Ptr params)
     inner_params->set_string(common_config_keys::ModelPath, model_path);
     inner_params->set_string(common_config_keys::DeviceType, device_type);
     inner_params->set_int(common_config_keys::DeviceIndex, device_index);
+    if (use_rdk) {
+        const auto options = _params->rdk.value_or(RdkModelOptions{});
+        if (inner_params->set_string(rdk_config::ModelName, options.model_name) != 0) {
+            RDX_RAISE_ERROR("RDK backend rejected model_name");
+        }
+        if (inner_params->set_int(rdk_config::TaskTimeoutMs, options.task_timeout_ms) != 0) {
+            RDX_RAISE_ERROR("RDK backend rejected task_timeout_ms");
+        }
+        if (inner_params->set_string(rdk_config::TensorFormat, options.tensor_format) != 0) {
+            RDX_RAISE_ERROR("RDK backend rejected tensor_format");
+        }
+    }
     if (model->open(inner_params) != 0) {
         // reset the model pointer if the model failed to open
         RDX_RAISE_ERROR("Failed to open the model");
@@ -128,15 +139,22 @@ int Yolo8ModelBase::open(KeyValueStore::Ptr params)
     validate_output_ports(input_info, output_ports);
 
     // Validation leaves the previous model usable if a new model is incompatible.
+    const auto model_metadata = use_rdk ? model->get_model_metadata() : std::make_shared<const InitConfig_t>(*_params);
+    const auto inference_metadata = use_rdk ? model->get_inference_metadata() : model_metadata;
     close();
     m_model = std::move(model);
     m_model_input_info = input_info;
     m_model_output_info = output_ports.size() == 1 ? output_ports.begin()->second : nullptr;
-    m_init_params = _params;
+    m_model_metadata = model_metadata;
+    m_inference_metadata = inference_metadata;
     RDX_INFO_DEV(nullptr, __func__, "Model opened with {} input and {} output ports",
                  input_ports.size(), output_ports.size());
 
     return 0;
+}
+
+void Yolo8ModelBase::validate_model_config(const InitConfig_t &) const
+{
 }
 
 void Yolo8ModelBase::validate_output_ports(
@@ -170,7 +188,8 @@ int Yolo8ModelBase::close()
     m_model.reset();
     m_model_input_info.reset();
     m_model_output_info.reset();
-    m_init_params.reset();
+    m_model_metadata.reset();
+    m_inference_metadata.reset();
     if (m_impl) {
         std::lock_guard<std::mutex> lock(m_impl->preprocess_mutex);
         m_impl->configured_input_size = cv::Size(0, 0);
@@ -182,12 +201,12 @@ int Yolo8ModelBase::close()
 
 KeyValueStore::ConstPtr Yolo8ModelBase::get_model_metadata() const
 {
-    return m_init_params;
+    return m_model_metadata;
 }
 
 KeyValueStore::ConstPtr Yolo8ModelBase::get_inference_metadata() const
 {
-    return m_init_params;
+    return m_inference_metadata;
 }
 
 int Yolo8ModelBase::do_inference(InferenceInOutData::Ptr inout_data)

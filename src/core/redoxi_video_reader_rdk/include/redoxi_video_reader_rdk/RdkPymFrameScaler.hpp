@@ -80,6 +80,8 @@ class REDOXI_VIDEO_READER_RDK_PUBLIC RdkPymFrameScaler final : public IFrameScal
      * @return True if open and ready to scale frames.
      */
     bool is_open() const noexcept override;
+    /** @brief Inspect tuning consumed by the active scaler. */
+    EffectiveScalerConfig effective_config() const override;
 
     /**
      * @brief Scale one NV12 frame via `HB_PYM` hardware feedback mode.

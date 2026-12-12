@@ -30,8 +30,15 @@ from redoxi_common_py.configs.base_node import (
     BaseRosNodeInitConfig,
     BaseRosNodeRuntimeConfig,
     ModelConfig,
+    ModelDevice,
+    RdkModelOptions,
+    RdkTensorFormat,
 )
 from redoxi_common_py.configs.video_reader_base import (
+    BackendVideoReaderInitConfig,
+    BackendVideoReaderRuntimeConfig,
+    DecoderOptions,
+    ScalerOptions,
     VideoBackendMode,
     VideoReaderBaseInitConfig,
     VideoReaderBaseRuntimeConfig,
@@ -74,7 +81,7 @@ class UsbPixelFormat(str, Enum):
 
 
 @define(kw_only=True)
-class UsbCameraVideoReaderInitConfig(VideoReaderBaseInitConfig):
+class UsbCameraVideoReaderInitConfig(BackendVideoReaderInitConfig):
     """Static initialization configuration for ``UsbCameraVideoReader`` nodes.
 
     Attributes
@@ -134,15 +141,23 @@ class UsbCameraVideoReaderInitConfig(VideoReaderBaseInitConfig):
     )
 
     def __attrs_post_init__(self) -> None:
-        """Validate minimum V4L2 MMAP ring buffer count."""
+        """Validate the V4L2 ring buffer count and known decoder constraints."""
         if self.v4l2_buffer_count < 2:
             raise ValueError(
                 f"'v4l2_buffer_count' must be >= 2, got {self.v4l2_buffer_count}"
             )
+        if (
+            self.pixel_format is UsbPixelFormat.Mjpg
+            and self.decoder_backend is VideoBackendMode.Cpu
+            and self.decoder_options.thread_count > 1
+        ):
+            raise ValueError(
+                "'decoder_options.thread_count' must be 0 or 1 for synchronous CPU MJPEG decoding"
+            )
 
 
 @define(kw_only=True)
-class UsbCameraVideoReaderRuntimeConfig(VideoReaderBaseRuntimeConfig):
+class UsbCameraVideoReaderRuntimeConfig(BackendVideoReaderRuntimeConfig):
     """Runtime configuration for ``UsbCameraVideoReader`` nodes."""
 
 
@@ -183,6 +198,13 @@ _REEXPORTS = (
     InterProcessPayloadPolicy,
     JsonConvertible,
     ModelConfig,
+    ModelDevice,
+    RdkModelOptions,
+    RdkTensorFormat,
+    BackendVideoReaderInitConfig,
+    BackendVideoReaderRuntimeConfig,
+    DecoderOptions,
+    ScalerOptions,
     OutputPortConfig,
     RedoxiTimeUnit,
     RetryPolicy,

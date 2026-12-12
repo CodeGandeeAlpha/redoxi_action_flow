@@ -20,7 +20,6 @@ find_package(redoxi_common_cpp REQUIRED)
 find_package(redoxi_public_msgs REQUIRED)
 find_package(redoxi_common_nodes REQUIRED)
 find_package(redoxi_shared_memory REQUIRED)
-find_package(redoxi_cmake_utils REQUIRED)
 find_package(json_struct REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(Boost REQUIRED)
@@ -36,6 +35,7 @@ set(srcfiles
   src/VideoFileSink.cpp
   src/ViewerSinkManager.cpp
   src/FrameViewerNode.cpp
+  src/StandaloneViewer.cpp
 )
 
 add_library(redoxi_video_viewer ${srcfiles})
@@ -90,13 +90,14 @@ install(
   RUNTIME DESTINATION bin
 )
 
-create_composable_components(redoxi_video_viewer
-  SOURCE_FILE "src/redoxi_video_viewer_components.cpp"
-  PLUGINS
-    "redoxi_works::node_pack::video_viewer::FrameViewerNode"
-  EXECUTABLES
-    "node_pack_video_viewer_FrameViewerNode"
-)
+add_library(redoxi_video_viewer_components SHARED src/redoxi_video_viewer_components.cpp)
+target_link_libraries(redoxi_video_viewer_components PUBLIC redoxi_video_viewer)
+rclcpp_components_register_nodes(redoxi_video_viewer_components "redoxi_works::node_pack::video_viewer::FrameViewerNode")
+install(TARGETS redoxi_video_viewer_components LIBRARY DESTINATION lib)
+
+add_executable(node_pack_video_viewer_FrameViewerNode src/frame_viewer_main.cpp)
+target_link_libraries(node_pack_video_viewer_FrameViewerNode PRIVATE redoxi_video_viewer)
+install(TARGETS node_pack_video_viewer_FrameViewerNode RUNTIME DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)

@@ -66,6 +66,8 @@ class REDOXI_VIDEO_READER_RDK_PUBLIC RdkMediaCodecDecoder final : public IVideoD
      * @return True if open and ready to decode packets.
      */
     bool is_open() const noexcept override;
+    /** @brief Inspect tuning consumed by the active decoder. */
+    EffectiveDecoderConfig effective_config() const override;
 
     /**
      * @brief Submit one compressed bitstream packet and append decoded ION NV12 frames.
