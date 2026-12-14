@@ -17,7 +17,7 @@ namespace redoxi_works::video_viewer
  *
  * All sink toggles default to @c false so callers and tests opt in explicitly
  * to the exact output backends they need (native GUI window, ROS 2 image topics,
- * built-in POSIX HTTP MJPEG server, and/or OpenCV video file writer).
+ * built-in POSIX HTTP/WebSocket server, and/or OpenCV video file writer).
  */
 struct REDOXI_VIDEO_VIEWER_PUBLIC ViewerSinkConfig {
     //! Target display/export width in pixels; <= 0 keeps original width (or preserves aspect ratio if height > 0).
@@ -68,7 +68,7 @@ struct REDOXI_VIDEO_VIEWER_PUBLIC ViewerSinkConfig {
     //! Use Reliable QoS (depth 10) instead of SensorData Best-Effort QoS (depth 1) on RosTopicSink.
     bool reliable_qos = false;
 
-    //! Enable MjpegHttpSink (zero-dependency POSIX TCP HTTP/1.1 server).
+    //! Enable MjpegHttpSink (zero-dependency POSIX TCP HTTP/1.1 and RFC 6455 WebSocket server).
     bool enable_mjpeg_http = false;
 
     //! IPv4 bind address for MjpegHttpSink (e.g., "0.0.0.0" or "127.0.0.1").
@@ -77,16 +77,19 @@ struct REDOXI_VIDEO_VIEWER_PUBLIC ViewerSinkConfig {
     //! TCP listen port for MjpegHttpSink; 0 selects an OS-assigned ephemeral port.
     int http_port = 8080;
 
-    //! Maximum concurrent /stream clients permitted by MjpegHttpSink.
+    //! Maximum concurrent /ws WebSocket clients permitted by MjpegHttpSink.
     int http_max_clients = 8;
 
-    //! Socket send timeout (SO_SNDTIMEO) in milliseconds for HTTP clients.
+    //! Bounded send cache capacity and per-client in-flight credit window in frames (must be >= 1).
+    int http_send_queue_size = 1;
+
+    //! Per-frame total send deadline and liveness timeout base in milliseconds for WebSocket/HTTP clients.
     int http_send_timeout_ms = 1000;
 
     //! Maximum milliseconds GET /snapshot.jpg waits for a fresh frame when no cached JPEG exists.
     int http_snapshot_wait_ms = 500;
 
-    //! Positive browser health-probe and reconnect interval in milliseconds.
+    //! Positive browser WebSocket reconnect interval in milliseconds.
     int http_reconnect_interval_ms = 1000;
 
     //! When true, MjpegHttpSink keeps the latest JPEG warm even when zero clients are connected.
@@ -163,6 +166,7 @@ struct REDOXI_VIDEO_VIEWER_PUBLIC ViewerSinkConfig {
         JS_MEMBER(http_bind_address),
         JS_MEMBER(http_port),
         JS_MEMBER(http_max_clients),
+        JS_MEMBER(http_send_queue_size),
         JS_MEMBER(http_send_timeout_ms),
         JS_MEMBER(http_snapshot_wait_ms),
         JS_MEMBER(http_reconnect_interval_ms),

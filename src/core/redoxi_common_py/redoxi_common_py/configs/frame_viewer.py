@@ -179,7 +179,7 @@ class ViewerSinkConfig(JsonConvertible):
     Matches ``redoxi_works::video_viewer::ViewerSinkConfig`` in
     ``redoxi_video_viewer/ViewerTypes.hpp``. All sink toggles default to
     ``False`` so callers opt in explicitly to native GUI, ROS 2 image topic,
-    built-in HTTP MJPEG, and/or video file recording backends.
+    built-in HTTP/WebSocket, and/or video file recording backends.
 
     Attributes
     ----------
@@ -230,8 +230,8 @@ class ViewerSinkConfig(JsonConvertible):
         Use Reliable QoS (depth 10) instead of SensorData Best-Effort QoS
         (depth 1) on ``RosTopicSink``. Defaults to ``False``.
     enable_mjpeg_http : bool
-        Enable ``MjpegHttpSink`` (zero-dependency POSIX TCP HTTP/1.1 server).
-        Defaults to ``False``.
+        Enable ``MjpegHttpSink`` (zero-dependency POSIX TCP HTTP/1.1 and
+        RFC 6455 WebSocket server). Defaults to ``False``.
     http_bind_address : str
         IPv4 bind address for ``MjpegHttpSink`` (for example ``"0.0.0.0"`` or
         ``"127.0.0.1"``). Defaults to ``"0.0.0.0"``.
@@ -239,17 +239,20 @@ class ViewerSinkConfig(JsonConvertible):
         TCP listen port for ``MjpegHttpSink`` in ``[0, 65535]`` (``0`` selects
         an OS-assigned ephemeral port). Defaults to ``8080``.
     http_max_clients : int
-        Maximum concurrent ``/stream`` clients permitted by ``MjpegHttpSink``.
-        Defaults to ``8``.
+        Maximum concurrent ``/ws`` WebSocket clients permitted by
+        ``MjpegHttpSink``. Defaults to ``8``.
+    http_send_queue_size : int
+        Bounded producer send cache capacity and per-client in-flight credit
+        window in frames (must be ``>= 1``). Defaults to ``1``.
     http_send_timeout_ms : int
-        Socket send timeout (``SO_SNDTIMEO``) in milliseconds for HTTP clients.
-        Defaults to ``1000``.
+        Per-frame total send deadline and liveness timeout base in milliseconds
+        for WebSocket/HTTP clients. Defaults to ``1000``.
     http_snapshot_wait_ms : int
         Maximum milliseconds ``GET /snapshot.jpg`` waits for a fresh frame when
         no cached JPEG exists. Defaults to ``500``.
     http_reconnect_interval_ms : int
-        Positive browser health-probe and reconnect interval in milliseconds.
-        Defaults to ``1000``.
+        Positive browser WebSocket reconnect interval in milliseconds. Defaults
+        to ``1000``.
     http_keep_latest_snapshot : bool
         When ``True``, ``MjpegHttpSink`` keeps the latest JPEG warm even when
         zero clients are connected. Defaults to ``False``.
@@ -290,6 +293,7 @@ class ViewerSinkConfig(JsonConvertible):
     http_bind_address: str = field(default="0.0.0.0", validator=_validate_non_empty_str)
     http_port: int = field(default=8080, validator=_validate_port)
     http_max_clients: int = field(default=8, validator=_validate_positive_int)
+    http_send_queue_size: int = field(default=1, validator=_validate_positive_int)
     http_send_timeout_ms: int = field(default=1000, validator=_validate_positive_int)
     http_snapshot_wait_ms: int = field(default=500, validator=_validate_positive_int)
     http_reconnect_interval_ms: int = field(default=1000, validator=_validate_positive_int)
@@ -358,8 +362,8 @@ class FrameViewerInitConfig(BaseRosNodeInitConfig):
         Async ``ProcessFrame`` action input port configuration (defaults to
         ``action_name="in/action"``, ``buffer_capacity=2``).
     viewer_sinks : ViewerSinkConfig
-        Shared sink configuration for GUI, ROS 2 topic, HTTP MJPEG, and video
-        file backends.
+        Shared sink configuration for GUI, ROS 2 topic, HTTP/WebSocket, and
+        video file backends.
     mode_label : str
         Optional HUD mode badge (for example ``"PASSIVE"`` or ``"ACTIVE"``);
         empty hides the badge.
