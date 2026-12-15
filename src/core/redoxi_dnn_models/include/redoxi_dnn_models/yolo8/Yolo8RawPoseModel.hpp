@@ -2,16 +2,13 @@
 
 #include <redoxi_dnn_models/yolo8/Yolo8PoseModel.hpp>
 #include <array>
+#include <redoxi_dnn_models/yolo/RawPoseHeads.hpp>
 #include <cstdint>
 #include <vector>
 
 namespace redoxi_works::inference::yolo8
 {
-/** @brief Borrowed, contiguous NCHW float32 raw pose tensor; the caller owns its storage. */
-struct RawPoseHeadView {
-    const float *data = nullptr;
-    std::array<int64_t, 4> shape{};
-};
+using yolo::RawPoseHeadView;
 
 /**
  * @brief Decode YOLOv8 pose heads without copying their source tensors.

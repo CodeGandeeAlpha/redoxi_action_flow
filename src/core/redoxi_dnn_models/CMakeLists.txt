@@ -19,10 +19,14 @@ add_library(redoxi_dnn_models
   src/redoxi_dnn_models.cpp
   src/yolo8/Yolo8PoseModel.cpp
   src/yolo8/Yolo8RawPoseModel.cpp
-  src/yolo8/Yolo8Preprocessor.cpp
+  src/yolo/YoloPreprocessor.cpp
   src/yolo8/Yolo8Postprocessor.cpp
   src/yolo8/Yolo8DetectionModel.cpp
-  src/yolo8/Yolo8ModelBase.cpp
+  src/yolo/YoloModelBase.cpp
+  src/yolo/PoseGeometry.cpp
+  src/yolo/RawPoseHeads.cpp
+  src/yolo26/Yolo26PoseModel.cpp
+  src/yolo26/Yolo26RawPoseModel.cpp
   src/message_conversion.cpp
   src/visualizations.cpp)
   

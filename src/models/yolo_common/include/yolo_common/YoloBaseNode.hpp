@@ -11,7 +11,7 @@
 #include <any>
 #include <array>
 #include <cstdint>
-#include <yolo8_series/base/Yolo8BaseTypes.hpp>
+#include <yolo_common/YoloBaseTypes.hpp>
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <redoxi_public_msgs/msg/detection.hpp>
@@ -24,11 +24,12 @@
 #include <redoxi_common_nodes/port_handlers/PullProcessReplyHandler.hpp>
 
 
-namespace redoxi_works::model_nodes::yolo8
+namespace redoxi_works::model_nodes::yolo
 {
 
+/** @brief Lifecycle and request handling shared by YOLO detector families. */
 template <YoloModelConcept TModel>
-class Yolo8BaseNode : public common_nodes::StartStopNode
+class YoloBaseNode : public common_nodes::StartStopNode
 {
   public:
     inline static constexpr const char *RequiredImageEncoding = sensor_msgs::image_encodings::RGB8;
@@ -69,21 +70,21 @@ class Yolo8BaseNode : public common_nodes::StartStopNode
 
   public:
     using BaseNode_t::BaseNode_t;
-    explicit Yolo8BaseNode<TModel>(const std::string &node_name,
+    explicit YoloBaseNode(const std::string &node_name,
                                    const std::string &ros_namespace,
                                    const rclcpp::NodeOptions &options = rclcpp::NodeOptions());
-    explicit Yolo8BaseNode<TModel>(const std::string &node_name,
+    explicit YoloBaseNode(const std::string &node_name,
                                    const rclcpp::NodeOptions &options = rclcpp::NodeOptions())
-        : Yolo8BaseNode(node_name, "", options)
+        : YoloBaseNode(node_name, "", options)
     {
     }
 
-    explicit Yolo8BaseNode<TModel>(const rclcpp::NodeOptions &options = rclcpp::NodeOptions())
-        : Yolo8BaseNode("Yolo8BaseNode", "", options)
+    explicit YoloBaseNode(const rclcpp::NodeOptions &options = rclcpp::NodeOptions())
+        : YoloBaseNode("YoloBaseNode", "", options)
     {
     }
 
-    virtual ~Yolo8BaseNode() noexcept;
+    virtual ~YoloBaseNode() noexcept;
 
   protected:
     // from base class
@@ -149,7 +150,7 @@ class Yolo8BaseNode : public common_nodes::StartStopNode
 
   private:
     struct Impl {
-        using Node_t = Yolo8BaseNode;
+        using Node_t = YoloBaseNode;
         Impl() = default;
 
         // this limits the number of inference resources, like GPU, NPU
@@ -183,7 +184,7 @@ class Yolo8BaseNode : public common_nodes::StartStopNode
 };
 
 template <YoloModelConcept TModel>
-Yolo8BaseNode<TModel>::Yolo8BaseNode(const std::string &node_name,
+YoloBaseNode<TModel>::YoloBaseNode(const std::string &node_name,
                                      const std::string &ros_namespace,
                                      const rclcpp::NodeOptions &options)
     : redoxi_works::common_nodes::StartStopNode(node_name, ros_namespace, options)
@@ -193,7 +194,7 @@ Yolo8BaseNode<TModel>::Yolo8BaseNode(const std::string &node_name,
 
 
 template <YoloModelConcept TModel>
-Yolo8BaseNode<TModel>::~Yolo8BaseNode() noexcept
+YoloBaseNode<TModel>::~YoloBaseNode() noexcept
 {
     _stop_step_thread();
     try {
@@ -207,7 +208,7 @@ Yolo8BaseNode<TModel>::~Yolo8BaseNode() noexcept
 }
 
 template <YoloModelConcept TModel>
-void Yolo8BaseNode<TModel>::_on_before_stop_step_thread()
+void YoloBaseNode<TModel>::_on_before_stop_step_thread()
 {
     if (m_detection_request_input_port) {
         m_detection_request_input_port->abort_pop();
@@ -224,7 +225,7 @@ void Yolo8BaseNode<TModel>::_on_before_stop_step_thread()
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_start()
+int YoloBaseNode<TModel>::_start()
 {
     // start the input port
     if (m_detection_request_input_port) {
@@ -249,7 +250,7 @@ int Yolo8BaseNode<TModel>::_start()
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_extract_image(cv::Mat *output,
+int YoloBaseNode<TModel>::_extract_image(cv::Mat *output,
                                           const std::shared_ptr<typename ByDetectionRequest::InputSourceData_t> &source_data)
 {
     if (!output) {
@@ -261,7 +262,7 @@ int Yolo8BaseNode<TModel>::_extract_image(cv::Mat *output,
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_extract_image(cv::Mat *output,
+int YoloBaseNode<TModel>::_extract_image(cv::Mat *output,
                                           const std::shared_ptr<typename ByImageRequest::InputSourceData_t> &source_data)
 {
     if (!output) {
@@ -273,7 +274,7 @@ int Yolo8BaseNode<TModel>::_extract_image(cv::Mat *output,
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_extract_image(cv::Mat *output,
+int YoloBaseNode<TModel>::_extract_image(cv::Mat *output,
                                           const redoxi_public_msgs::msg::Frame &frame_msg)
 {
     if (!output) {
@@ -287,7 +288,7 @@ int Yolo8BaseNode<TModel>::_extract_image(cv::Mat *output,
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_process_detection_result(typename ByImageRequest::OutputSourceData_t *output_source_data,
+int YoloBaseNode<TModel>::_process_detection_result(typename ByImageRequest::OutputSourceData_t *output_source_data,
                                                      const DetectionResult_t &det_result,
                                                      const typename ByImageRequest::InputSourceData_t &source_data,
                                                      const cv::Mat &input_image)
@@ -316,7 +317,7 @@ int Yolo8BaseNode<TModel>::_process_detection_result(typename ByImageRequest::Ou
 
 //! in detection request, convert the detection result to ROS message, for replying to client
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_process_detection_result(typename ByDetectionRequest::InputActionResult_t *output_action_result,
+int YoloBaseNode<TModel>::_process_detection_result(typename ByDetectionRequest::InputActionResult_t *output_action_result,
                                                      const DetectionResult_t &det_result,
                                                      const typename ByDetectionRequest::InputSourceData_t &source_data,
                                                      const cv::Mat &input_image)
@@ -336,7 +337,7 @@ int Yolo8BaseNode<TModel>::_process_detection_result(typename ByDetectionRequest
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &runtime_config)
+int YoloBaseNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &runtime_config)
 {
     // TODO: handle the case where output port is nullptr but input port is valid
     // should still work
@@ -448,7 +449,7 @@ int Yolo8BaseNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_create_detection_request_handler(const RuntimeConfig_t &runtime_config)
+int YoloBaseNode<TModel>::_create_detection_request_handler(const RuntimeConfig_t &runtime_config)
 {
     RDX_INFO_DEV(this, __func__, false, "{}", "Creating detection request handler");
     using ActionDataTrait_t = typename ByDetectionRequest::InputPort_t::ActionDataTrait_t;
@@ -561,14 +562,14 @@ int Yolo8BaseNode<TModel>::_create_detection_request_handler(const RuntimeConfig
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_stop()
+int YoloBaseNode<TModel>::_stop()
 {
     _close_all_ports();
     return 0;
 }
 
 template <YoloModelConcept TModel>
-void Yolo8BaseNode<TModel>::_close_all_ports()
+void YoloBaseNode<TModel>::_close_all_ports()
 {
     // stop the input port from receiving new goals
     if (m_detection_request_input_port) {
@@ -596,7 +597,7 @@ void Yolo8BaseNode<TModel>::_close_all_ports()
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_do_inference(DetectionResult_t *output_result,
+int YoloBaseNode<TModel>::_do_inference(DetectionResult_t *output_result,
                                          const cv::Mat &input_image,
                                          const InferenceResource_t &resource,
                                          std::optional<UUIDType> msg_uuid)
@@ -660,13 +661,15 @@ int Yolo8BaseNode<TModel>::_do_inference(DetectionResult_t *output_result,
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_update_runtime_config(std::shared_ptr<BaseRuntimeConfig_t> runtime_config)
+int YoloBaseNode<TModel>::_update_runtime_config(std::shared_ptr<BaseRuntimeConfig_t> runtime_config)
 {
     RDX_INFO_DEV(this, __func__, false, "{}", "Updating runtime config");
     (void)runtime_config;
 
     // initialize detection request handler
     auto config = std::dynamic_pointer_cast<RuntimeConfig_t>(runtime_config);
+    if (!config) throw std::invalid_argument("Invalid YOLO runtime configuration");
+    TModel::validate_output_config(config->model_output_config);
 
     RDX_INFO_DEV(this, __func__, false, "{}", "Creating detection request handler");
     _create_detection_request_handler(*config);
@@ -678,11 +681,11 @@ int Yolo8BaseNode<TModel>::_update_runtime_config(std::shared_ptr<BaseRuntimeCon
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_update_init_config(std::shared_ptr<BaseInitConfig_t> init_config)
+int YoloBaseNode<TModel>::_update_init_config(std::shared_ptr<BaseInitConfig_t> init_config)
 {
     auto config = std::dynamic_pointer_cast<InitConfig_t>(init_config);
     if (!config) {
-        RDX_RAISE_ERROR("[f={}] Failed to convert init config to Yolo8BodyPoseDetectorNode::InitConfig_t", __func__);
+        RDX_RAISE_ERROR("[f={}] Failed to convert init config to YoloBaseNode::InitConfig_t", __func__);
     }
 
     // NOTE: create all input ports first, and then output ports
@@ -749,7 +752,7 @@ int Yolo8BaseNode<TModel>::_update_init_config(std::shared_ptr<BaseInitConfig_t>
 }
 
 template <YoloModelConcept TModel>
-void Yolo8BaseNode<TModel>::_draw_visualization(cv::Mat &canvas,
+void YoloBaseNode<TModel>::_draw_visualization(cv::Mat &canvas,
                                                 const DetectionResult_t &detections)
 {
 #ifndef RDX_DISABLE_DEBUG
@@ -764,7 +767,7 @@ void Yolo8BaseNode<TModel>::_draw_visualization(cv::Mat &canvas,
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_process_detection_request()
+int YoloBaseNode<TModel>::_process_detection_request()
 {
     if (!m_impl->work_then_reply_handler) {
         // no detection request handler, error, should not reach here
@@ -791,7 +794,7 @@ int Yolo8BaseNode<TModel>::_process_detection_request()
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_process_image_request()
+int YoloBaseNode<TModel>::_process_image_request()
 {
     if (!m_impl->work_then_send_handler) {
         // no image request handler, error, should not reach here
@@ -821,7 +824,7 @@ int Yolo8BaseNode<TModel>::_process_image_request()
 }
 
 template <YoloModelConcept TModel>
-void Yolo8BaseNode<TModel>::_step()
+void YoloBaseNode<TModel>::_step()
 {
     // RDX_INFO_DEV(this, __func__, false, "{}", "Stepping");
     try {
@@ -837,7 +840,7 @@ void Yolo8BaseNode<TModel>::_step()
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_create_inference_resource(
+int YoloBaseNode<TModel>::_create_inference_resource(
     std::shared_ptr<typename InitConfig_t::ModelConfig_t> model_config,
     int replicas)
 {
@@ -847,9 +850,9 @@ int Yolo8BaseNode<TModel>::_create_inference_resource(
     auto model = std::make_shared<InferenceModel_t>();
     auto model_init_params = model->create_init_params();
     {
-        auto _init_params = std::dynamic_pointer_cast<inference::yolo8::Yolo8ModelConfig>(model_init_params);
+        auto _init_params = std::dynamic_pointer_cast<typename InferenceModel_t::InitConfig_t>(model_init_params);
         if (!_init_params) {
-            RDX_RAISE_ERROR("Failed to cast model init params to Yolo8ModelConfig");
+            RDX_RAISE_ERROR("Failed to cast model init params to YoloModelConfig");
         }
         *_init_params = *model_config;
     }
@@ -876,7 +879,7 @@ int Yolo8BaseNode<TModel>::_create_inference_resource(
 }
 
 template <YoloModelConcept TModel>
-int Yolo8BaseNode<TModel>::_create_all_inference_resources(
+int YoloBaseNode<TModel>::_create_all_inference_resources(
     const std::vector<std::shared_ptr<typename InitConfig_t::ModelConfig_t>> &model_configs)
 {
     RDX_INFO_DEV(this, __func__, false, "{}", "Starting to create inference resources");
@@ -915,4 +918,4 @@ int Yolo8BaseNode<TModel>::_create_all_inference_resources(
 }
 
 
-} // namespace redoxi_works::model_nodes::yolo8
+} // namespace redoxi_works::model_nodes::yolo

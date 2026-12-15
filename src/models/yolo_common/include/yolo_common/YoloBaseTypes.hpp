@@ -11,30 +11,28 @@
 
 #include <optional>
 #include <json_struct/json_struct.h>
-#include <yolo8_series/yolo8_series.hpp>
 
 #include <redoxi_common_cpp/redoxi_concepts.hpp>
 #include <redoxi_common_nodes/detection_ports/DetectionRequestInputPort.hpp>
 #include <redoxi_common_nodes/detection_ports/DetectionResponseOutputPort.hpp>
 #include <redoxi_common_nodes/image_ports/AsyncImageInputPort.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8ModelBase.hpp>
-// #include <redoxi_dnn_models/yolo8/Yolo8PoseModel.hpp>
+#include <redoxi_dnn_models/yolo/YoloModelBase.hpp>
 #include <redoxi_common_nodes/base_nodes/StartStopNode.hpp>
 
-namespace redoxi_works::model_nodes::yolo8
+namespace redoxi_works::model_nodes::yolo
 {
 
-//! Concept for a YOLO model
+/** @brief Model interface used by the shared YOLO action node. */
 template <typename T>
 concept YoloModelConcept = requires(T model)
 {
-    requires std::derived_from<T, inference::yolo8::Yolo8ModelBase>;
+    requires std::derived_from<T, inference::yolo::YoloModelBase>;
 
     typename T::InitConfig_t;
-    requires std::derived_from<typename T::InitConfig_t, inference::yolo8::Yolo8ModelConfig>;
+    requires std::derived_from<typename T::InitConfig_t, inference::yolo::YoloModelConfig>;
 
     typename T::OutputConfig_t;
-    requires std::derived_from<typename T::OutputConfig_t, inference::yolo8::PostprocessorConfig>;
+    requires std::derived_from<typename T::OutputConfig_t, inference::yolo::PostprocessorConfig>;
 
     typename T::SingleImageOutput_t;
     requires std::derived_from<typename T::SingleImageOutput_t, inference::detection::types::SingleImageOutput>;
@@ -46,7 +44,7 @@ concept YoloModelConcept = requires(T model)
     requires std::derived_from<typename T::Keypoint_t, inference::detection::types::Keypoint>;
 };
 
-// a single inference resource, should be used by one single thread
+/** @brief One request buffer leased to one worker at a time. */
 template <YoloModelConcept TModel>
 struct InferenceResource {
     using Model_t = TModel;
@@ -69,6 +67,7 @@ using ImageRequestOutputPort = detection_ports::response_only::DetectionResponse
 
 //! input/output ports config when you send detection request to this node
 //! using this type of input, the node will process the detection request and send the result back to you
+/** @brief Request/reply input for frame detection. */
 struct DetectionRequestConfig {
     using InputPort_t = DetectionRequestInputPort;
     std::shared_ptr<InputPort_t::InitConfig_t> input_port_config = std::make_shared<InputPort_t::InitConfig_t>();
@@ -79,6 +78,7 @@ struct DetectionRequestConfig {
 //! input/output ports config when you send image to this node
 //! using this type of input, the node will process the image but do not return detection result,
 //! it will send the result to downstreams
+/** @brief Image input and asynchronous detection output. */
 struct ImageRequestConfig {
     using InputPort_t = ImageRequestInputPort;
     using OutputPort_t = ImageRequestOutputPort;
@@ -93,6 +93,7 @@ struct ImageRequestConfig {
               JS_MEMBER(output_enqueue_policy));
 };
 
+/** @brief Detector resources and port settings. */
 template <YoloModelConcept TModel>
 struct InitConfig : public common_nodes::StartStopNode::InitConfig_t {
     virtual ~InitConfig() = default;
@@ -101,7 +102,7 @@ struct InitConfig : public common_nodes::StartStopNode::InitConfig_t {
     using DetectionRequestConfig_t = DetectionRequestConfig;
     using ImageRequestConfig_t = ImageRequestConfig;
 
-    // yolo8 model configurations, different model will work concurrently
+    // YOLO model configurations, different model will work concurrently
     // if the same model config is pushed multiple times, they are regarded as replicas of the same model
     // and they will share the same model instance but using different inference inout data
     std::vector<std::shared_ptr<ModelConfig_t>> model_configs;
@@ -127,6 +128,7 @@ struct InitConfig : public common_nodes::StartStopNode::InitConfig_t {
         JS_MEMBER(publish_probe_detection_done_topic));
 };
 
+/** @brief Runtime thresholds and request policy. */
 template <YoloModelConcept TModel>
 struct RuntimeConfig : public common_nodes::StartStopNode::RuntimeConfig_t {
     using Model_t = TModel;
@@ -138,7 +140,7 @@ struct RuntimeConfig : public common_nodes::StartStopNode::RuntimeConfig_t {
     bool enable_blocking_mode = false;
 
     // the default model output configurations
-    ModelOutputConfig_t model_output_config;
+    ModelOutputConfig_t model_output_config = TModel::default_output_config();
 
     // publish to visualization topic?
     // only work if visualization_topic is set in init config
@@ -154,4 +156,4 @@ struct RuntimeConfig : public common_nodes::StartStopNode::RuntimeConfig_t {
         JS_MEMBER(enable_visualization),
         JS_MEMBER(enable_performance_probe));
 };
-} // namespace redoxi_works::model_nodes::yolo8
+} // namespace redoxi_works::model_nodes::yolo

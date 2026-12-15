@@ -3,13 +3,13 @@
 #include <unordered_map>
 #include <string>
 #include <redoxi_dnn_models/redoxi_dnn_models.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8ModelBase.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8ModelTypes.hpp>
+#include <redoxi_dnn_models/yolo/YoloModelBase.hpp>
+#include <redoxi_dnn_models/yolo/YoloModelTypes.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8Postprocessor.hpp>
 namespace redoxi_works::inference::yolo8
 {
 
-class Yolo8DetectionModel : public Yolo8ModelBase
+class Yolo8DetectionModel : public yolo::YoloModelBase
 {
   public:
     // postprocess the model output, and get the detections

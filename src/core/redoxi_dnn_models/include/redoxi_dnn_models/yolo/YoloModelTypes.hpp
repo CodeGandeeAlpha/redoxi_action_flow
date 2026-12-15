@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace redoxi_works::inference::yolo8
+namespace redoxi_works::inference::yolo
 {
 
 /** @brief Backend-specific settings forwarded to the RDK runtime. */
@@ -54,11 +54,11 @@ struct RdkModelOptions {
 };
 
 /** @brief Initialization configuration for a YOLO model wrapper. */
-class Yolo8ModelConfig : public defaults::DefaultKeyValueStore
+class YoloModelConfig : public defaults::DefaultKeyValueStore
 {
   public:
-    using Ptr = std::shared_ptr<Yolo8ModelConfig>;
-    using ConstPtr = std::shared_ptr<const Yolo8ModelConfig>;
+    using Ptr = std::shared_ptr<YoloModelConfig>;
+    using ConstPtr = std::shared_ptr<const YoloModelConfig>;
 
     struct AcceptableKeys {
         inline static constexpr auto ModelPath = common_config_keys::ModelPath;
@@ -68,7 +68,7 @@ class Yolo8ModelConfig : public defaults::DefaultKeyValueStore
 
   public:
     /** @brief Register the wrapper's scalar keys with their default values. */
-    Yolo8ModelConfig()
+    YoloModelConfig()
     {
         register_key(KeyInfo{AcceptableKeys::ModelPath,
                              "string", "The path to the model file"},
@@ -82,14 +82,14 @@ class Yolo8ModelConfig : public defaults::DefaultKeyValueStore
     }
 
     /** @brief Copy options while binding key lookups to this object's own storage. */
-    Yolo8ModelConfig(const Yolo8ModelConfig &other)
-        : Yolo8ModelConfig()
+    YoloModelConfig(const YoloModelConfig &other)
+        : YoloModelConfig()
     {
         *this = other;
     }
 
     /** @brief Replace configuration values without copying the key-store pointers. */
-    Yolo8ModelConfig &operator=(const Yolo8ModelConfig &other)
+    YoloModelConfig &operator=(const YoloModelConfig &other)
     {
         m_model_path = other.m_model_path;
         m_device_type = other.m_device_type;
@@ -99,14 +99,14 @@ class Yolo8ModelConfig : public defaults::DefaultKeyValueStore
     }
 
     /** @brief Compare the complete wrapper and backend configuration. */
-    bool operator==(const Yolo8ModelConfig &other) const
+    bool operator==(const YoloModelConfig &other) const
     {
         return std::tie(m_model_path, m_device_type, m_device_index, rdk) ==
                std::tie(other.m_model_path, other.m_device_type, other.m_device_index, other.rdk);
     }
 
     /** @brief Order complete configurations for associative containers. */
-    bool operator<(const Yolo8ModelConfig &other) const
+    bool operator<(const YoloModelConfig &other) const
     {
         return std::tie(m_model_path, m_device_type, m_device_index, rdk) <
                std::tie(other.m_model_path, other.m_device_type, other.m_device_index, other.rdk);
@@ -138,6 +138,9 @@ class Yolo8ModelConfig : public defaults::DefaultKeyValueStore
             rdk->validate();
         }
     }
+
+    /** @brief Configured backend identifier. */
+    const std::string &device_type() const noexcept { return m_device_type; }
 
     /** @brief Options explicitly supplied for RDK, if any. */
     std::optional<RdkModelOptions> rdk;
@@ -182,7 +185,7 @@ class PostprocessorConfig
               JS_MEMBER(id_name_map));
 };
 
-} // namespace redoxi_works::inference::yolo8
+} // namespace redoxi_works::inference::yolo
 
 namespace JS
 {
@@ -241,9 +244,9 @@ Error read_model_object(Config &config, ParseContext &context,
 
 /** @brief Strict parser for the nested RDK backend option group. */
 template <>
-struct TypeHandler<redoxi_works::inference::yolo8::RdkModelOptions>
-    : TypeHandler<redoxi_works::inference::yolo8::RdkModelOptions, detail::ModelConfigSerializerTag> {
-    using Config = redoxi_works::inference::yolo8::RdkModelOptions;
+struct TypeHandler<redoxi_works::inference::yolo::RdkModelOptions>
+    : TypeHandler<redoxi_works::inference::yolo::RdkModelOptions, detail::ModelConfigSerializerTag> {
+    using Config = redoxi_works::inference::yolo::RdkModelOptions;
 
     /** @brief Parse and validate known option fields without scalar coercion. */
     static Error to(Config &config, ParseContext &context)
@@ -266,9 +269,9 @@ struct TypeHandler<redoxi_works::inference::yolo8::RdkModelOptions>
 
 /** @brief Strict parser for a YOLO model initialization object. */
 template <>
-struct TypeHandler<redoxi_works::inference::yolo8::Yolo8ModelConfig>
-    : TypeHandler<redoxi_works::inference::yolo8::Yolo8ModelConfig, detail::ModelConfigSerializerTag> {
-    using Config = redoxi_works::inference::yolo8::Yolo8ModelConfig;
+struct TypeHandler<redoxi_works::inference::yolo::YoloModelConfig>
+    : TypeHandler<redoxi_works::inference::yolo::YoloModelConfig, detail::ModelConfigSerializerTag> {
+    using Config = redoxi_works::inference::yolo::YoloModelConfig;
 
     /** @brief Parse and validate model routing and backend options transactionally. */
     static Error to(Config &config, ParseContext &context)
@@ -297,7 +300,7 @@ struct TypeHandler<redoxi_works::inference::yolo8::Yolo8ModelConfig>
                     parsed.rdk.reset();
                     return Error::NoError;
                 }
-                return TypeHandler<redoxi_works::inference::yolo8::RdkModelOptions>::to(parsed.rdk.emplace(), context);
+                return TypeHandler<redoxi_works::inference::yolo::RdkModelOptions>::to(parsed.rdk.emplace(), context);
             }
             return Error::IllegalPropertyName;
         });

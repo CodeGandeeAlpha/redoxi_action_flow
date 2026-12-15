@@ -2,7 +2,7 @@
 
 #include <redoxi_dnn_models/redoxi_dnn_models.hpp>
 #include <redoxi_dnn_models/detection_types.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8ModelBase.hpp>
+#include <redoxi_dnn_models/yolo/YoloModelBase.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8Postprocessor.hpp>
 
 namespace redoxi_works::inference::yolo8
@@ -10,10 +10,12 @@ namespace redoxi_works::inference::yolo8
 // using namespace redoxi_works::inference::detection::types;
 namespace det_types = redoxi_works::inference::detection::types;
 
-class Yolo8PoseModel : public Yolo8ModelBase
+class Yolo8PoseModel : public yolo::YoloModelBase
 {
   public:
-    // Yolo8Pose specific
+    /** @brief Validate decoded field packing before accepting a pose model. */
+    void validate_output_ports(ModelPortInfo::ConstPtr input,
+                               const ModelPortInfo::ConstPtrMap &outputs) const override;
 
     // postprocess the model output, and get the detections
     virtual det_types::SingleImageOutput::List get_output_detections(

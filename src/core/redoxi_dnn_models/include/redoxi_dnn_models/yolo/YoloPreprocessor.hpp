@@ -11,14 +11,14 @@
 #include <stdexcept>
 #include <type_traits>
 
-namespace redoxi_works::inference::yolo8
+namespace redoxi_works::inference::yolo
 {
 using namespace redoxi_works::inference::detection::types;
 
 /**
- * @brief Configuration for YOLOv8 image letterbox resizing and interpolation.
+ * @brief Configuration for YOLO image letterbox resizing and interpolation.
  */
-class Yolo8PreprocessorConfig
+class YoloPreprocessorConfig
 {
   public:
     cv::Size model_input_image_size;
@@ -26,9 +26,9 @@ class Yolo8PreprocessorConfig
 };
 
 /**
- * @brief Reusable scratch storage for Yolo8Preprocessor to avoid per-frame cv::Mat allocations.
+ * @brief Reusable scratch storage for YoloPreprocessor to avoid per-frame cv::Mat allocations.
  */
-struct Yolo8PreprocessorScratch {
+struct YoloPreprocessorScratch {
     cv::Mat resized_roi;
     cv::Mat converted_fallback;
 };
@@ -328,9 +328,9 @@ inline void write_typed_roi(
 } // namespace detail
 
 /**
- * @brief Letterbox and tensor-layout preprocessor for YOLOv8 models.
+ * @brief Letterbox and tensor-layout preprocessor for YOLO models.
  */
-class Yolo8Preprocessor
+class YoloPreprocessor
 {
   public:
     // the model always expect 3 channels
@@ -339,13 +339,13 @@ class Yolo8Preprocessor
     // the model always expect the input image format to be "rgb8"
     inline constexpr static const char *ModelInputImageFormat = sensor_msgs::image_encodings::RGB8;
 
-    virtual ~Yolo8Preprocessor() = default;
+    virtual ~YoloPreprocessor() = default;
 
     /**
      * @brief Configure the preprocessor with target model input dimensions and interpolation mode.
      * @param config Preprocessor configuration to copy into internal state.
      */
-    virtual void init(const Yolo8PreprocessorConfig &config);
+    virtual void init(const YoloPreprocessorConfig &config);
 
     /**
      * @brief Preprocess a batch of images into an output tensor buffer.
@@ -366,7 +366,7 @@ class Yolo8Preprocessor
         ImagePreprocessInfo::List *output_preprocess_info,
         const std::vector<cv::Mat> &input_images,
         const std::string &image_format,
-        Yolo8PreprocessorScratch *scratch = nullptr,
+        YoloPreprocessorScratch *scratch = nullptr,
         bool padding_already_zero = false) const;
 
   protected:
@@ -389,22 +389,22 @@ class Yolo8Preprocessor
         ImagePreprocessInfo *output_preprocess_info,
         const cv::Mat &input_image,
         const std::string &image_encoding,
-        Yolo8PreprocessorScratch *scratch = nullptr,
+        YoloPreprocessorScratch *scratch = nullptr,
         bool padding_already_zero = false) const;
 
   protected:
-    Yolo8PreprocessorConfig m_config;
+    YoloPreprocessorConfig m_config;
 };
 
 template <typename T>
 requires std::is_floating_point_v<T> || std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t>
-void Yolo8Preprocessor::preprocess(
+void YoloPreprocessor::preprocess(
     T *output_tensor_data,
     inference::TensorFormat output_tensor_format,
     ImagePreprocessInfo *output_preprocess_info,
     const cv::Mat &input_image,
     const std::string &image_encoding,
-    Yolo8PreprocessorScratch *scratch,
+    YoloPreprocessorScratch *scratch,
     bool padding_already_zero) const
 {
     if (!output_tensor_data) {
@@ -446,8 +446,8 @@ void Yolo8Preprocessor::preprocess(
         source_image_size, model_input_image_size);
     pinfo.roi_in_model_input_image = cv::Rect(0, 0, dst_roi_size.width, dst_roi_size.height);
 
-    thread_local Yolo8PreprocessorScratch tls_scratch;
-    Yolo8PreprocessorScratch &active_scratch = scratch ? *scratch : tls_scratch;
+    thread_local YoloPreprocessorScratch tls_scratch;
+    YoloPreprocessorScratch &active_scratch = scratch ? *scratch : tls_scratch;
 
     const cv::Mat *active_roi = &input_image;
     if (source_image_size != dst_roi_size) {
@@ -517,13 +517,13 @@ void Yolo8Preprocessor::preprocess(
 
 template <typename T>
 requires std::is_floating_point_v<T> || std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t>
-void Yolo8Preprocessor::preprocess(
+void YoloPreprocessor::preprocess(
     T *output_tensor_data,
     inference::TensorFormat output_tensor_format,
     ImagePreprocessInfo::List *output_preprocess_info,
     const std::vector<cv::Mat> &input_images,
     const std::string &image_format,
-    Yolo8PreprocessorScratch *scratch,
+    YoloPreprocessorScratch *scratch,
     bool padding_already_zero) const
 {
     //! All images must be of the same size
@@ -531,8 +531,8 @@ void Yolo8Preprocessor::preprocess(
         throw std::runtime_error("No input images provided");
     }
 
-    thread_local Yolo8PreprocessorScratch tls_scratch;
-    Yolo8PreprocessorScratch &active_scratch = scratch ? *scratch : tls_scratch;
+    thread_local YoloPreprocessorScratch tls_scratch;
+    YoloPreprocessorScratch &active_scratch = scratch ? *scratch : tls_scratch;
 
     //! Just call the single image version for each image in the batch
     ImagePreprocessInfo::List pinfo_list(input_images.size());
@@ -559,4 +559,4 @@ void Yolo8Preprocessor::preprocess(
     }
 }
 
-} // namespace redoxi_works::inference::yolo8
+} // namespace redoxi_works::inference::yolo

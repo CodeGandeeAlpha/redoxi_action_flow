@@ -1,9 +1,9 @@
 #include <redoxi_dnn_models/_pch.hpp>
 
 #include <redoxi_dnn_models/yolo8/Yolo8DetectionModel.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8ModelBaseImpl.hpp>
+#include <redoxi_dnn_models/yolo/YoloModelBaseImpl.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8Postprocessor.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8Preprocessor.hpp>
+#include <redoxi_dnn_models/yolo/YoloPreprocessor.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8ClassMappings.hpp>
 #include <pluginlib/class_loader.hpp>
@@ -46,7 +46,7 @@ std::vector<SingleImageOutput> Yolo8DetectionModel::get_output_detections(
     if (!any_data) {
         RDX_RAISE_ERROR("Preprocess info not found");
     }
-    auto preprocess_info = std::any_cast<yolo8::ImagePreprocessInfo::List>(*any_data);
+    auto preprocess_info = std::any_cast<yolo::ImagePreprocessInfo::List>(*any_data);
 
     DetectionModelPostprocessor postprocessor;
     postprocessor.init(config);

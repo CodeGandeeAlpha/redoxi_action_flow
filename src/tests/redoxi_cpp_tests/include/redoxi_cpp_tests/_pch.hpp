@@ -14,7 +14,7 @@
 #include <std_msgs/msg/string.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 
-#include <yolo8_series/base/Yolo8BaseTypes.hpp>
+#include <yolo_common/YoloBaseTypes.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <redoxi_public_msgs/msg/detection.hpp>
 #include <redoxi_dnn_models/message_conversion.hpp>

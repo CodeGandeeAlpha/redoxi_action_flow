@@ -1,15 +1,15 @@
 #pragma once
 
-#include <redoxi_dnn_models/yolo8/Yolo8ModelBase.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8Preprocessor.hpp>
+#include <redoxi_dnn_models/yolo/YoloModelBase.hpp>
+#include <redoxi_dnn_models/yolo/YoloPreprocessor.hpp>
 #include <pluginlib/class_loader.hpp>
 #include <cstdint>
 #include <mutex>
 #include <vector>
 
-namespace redoxi_works::inference::yolo8
+namespace redoxi_works::inference::yolo
 {
-struct Yolo8ModelBase::Impl {
+struct YoloModelBase::Impl {
     struct TensorBufferGeometry {
         int64_t batch_size = 0;
         int64_t channels = 0;
@@ -48,12 +48,12 @@ struct Yolo8ModelBase::Impl {
 
     // Guarded reusable preprocessing buffers owned by this model instance
     std::mutex preprocess_mutex;
-    Yolo8Preprocessor preprocessor;
+    YoloPreprocessor preprocessor;
     cv::Size configured_input_size{0, 0};
-    Yolo8PreprocessorScratch preprocess_scratch;
+    YoloPreprocessorScratch preprocess_scratch;
     std::vector<float> float_tensor_buffer;
     std::vector<uint8_t> uint8_tensor_buffer;
     TensorBufferGeometry float_buffer_geometry;
     TensorBufferGeometry uint8_buffer_geometry;
 };
-} // namespace redoxi_works::inference::yolo8
+} // namespace redoxi_works::inference::yolo

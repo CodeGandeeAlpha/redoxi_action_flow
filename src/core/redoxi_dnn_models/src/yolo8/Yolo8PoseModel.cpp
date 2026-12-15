@@ -3,11 +3,12 @@
 
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8PoseModel.hpp>
+#include <redoxi_dnn_models/yolo/PoseGeometry.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <redoxi_common_cpp/image_proc/utils.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8Preprocessor.hpp>
+#include <redoxi_dnn_models/yolo/YoloPreprocessor.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8Postprocessor.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8ModelBaseImpl.hpp>
+#include <redoxi_dnn_models/yolo/YoloModelBaseImpl.hpp>
 
 namespace redoxi_works::inference::yolo8
 {
@@ -27,7 +28,7 @@ det_types::SingleImageOutput::List
         RDX_RAISE_ERROR("Unsupported model output dtype: {}, required float32", port_data->get_dtype_str());
     }
 
-    // expected output tensor (batch_size, 4+num_keypoints*3, num_objects)
+    // expected output tensor (batch_size, 5+num_keypoints*3, num_objects)
     auto tensor_shape = port_data->get_shape();
     const float *tensor_data = nullptr;
     port_data->get_tensor_data(&tensor_data);
@@ -55,12 +56,21 @@ det_types::SingleImageOutput::List
     return outputs;
 }
 
-const std::vector<std::pair<int, int>> &
-    Yolo8PoseModel::get_keypoint_connections()
+const std::vector<std::pair<int, int>> &Yolo8PoseModel::get_keypoint_connections()
 {
-    static const std::vector<std::pair<int, int>> connections = {
-        {15, 13}, {13, 11}, {16, 14}, {14, 12}, {11, 12}, {5, 11}, {6, 12}, {5, 6}, {5, 7}, {6, 8}, {7, 9}, {8, 10}, {1, 2}, {0, 1}, {0, 2}, {1, 3}, {2, 4}, {3, 5}, {4, 6}};
-    return connections;
+    return yolo::coco_pose_connections();
+}
+
+void Yolo8PoseModel::validate_output_ports(ModelPortInfo::ConstPtr input,
+                                           const ModelPortInfo::ConstPtrMap &outputs) const
+{
+    YoloModelBase::validate_output_ports(input, outputs);
+    const auto shape = outputs.begin()->second->get_shape();
+    if (shape[1] < 8 || (shape[1] - 5) % 3 != 0 || shape[2] == 0) {
+        throw std::invalid_argument("YOLOv8 pose expects [batch, 5+3K, boxes], got [" +
+                                    std::to_string(shape[0]) + ", " + std::to_string(shape[1]) +
+                                    ", " + std::to_string(shape[2]) + "]");
+    }
 }
 
 namespace
@@ -71,9 +81,6 @@ void apply_pose_nms_and_restore(
     const PostprocessorConfig &config,
     const det_types::ImagePreprocessInfo &preprocess_info)
 {
-    det_types::SingleImageOutput final_output;
-    final_output.source_image_size = preprocess_info.source_image_size;
-
     const float nms_threshold = config.iou_threshold;
     float conf_threshold = config.conf_threshold;
     if (conf_threshold < 0.0f) {
@@ -105,33 +112,7 @@ void apply_pose_nms_and_restore(
         detections = std::move(filtered_detections);
     }
 
-    if (!detections.empty()) {
-        // transform all coordinates from model input space to source image space
-        const auto dx_model = -preprocess_info.roi_in_model_input_image.x;
-        const auto dy_model = -preprocess_info.roi_in_model_input_image.y;
-        const auto scale_x = preprocess_info.roi_in_source_image.width /
-                             static_cast<float>(preprocess_info.roi_in_model_input_image.width);
-        const auto scale_y = preprocess_info.roi_in_source_image.height /
-                             static_cast<float>(preprocess_info.roi_in_model_input_image.height);
-        const auto dx_source = preprocess_info.roi_in_source_image.x;
-        const auto dy_source = preprocess_info.roi_in_source_image.y;
-
-        for (auto &det : detections) {
-            det.xywh[0] = (det.xywh[0] + dx_model) * scale_x + dx_source;
-            det.xywh[1] = (det.xywh[1] + dy_model) * scale_y + dy_source;
-            det.xywh[2] *= scale_x;
-            det.xywh[3] *= scale_y;
-
-            // transform keypoints
-            for (auto &kp : det.keypoints) {
-                kp.xy[0] = (kp.xy[0] + dx_model) * scale_x + dx_source;
-                kp.xy[1] = (kp.xy[1] + dy_model) * scale_y + dy_source;
-            }
-        }
-    }
-
-    final_output.objects = std::move(detections);
-    *output_result = std::move(final_output);
+    *output_result = yolo::restore_pose_coordinates(std::move(detections), preprocess_info);
 }
 } // namespace
 

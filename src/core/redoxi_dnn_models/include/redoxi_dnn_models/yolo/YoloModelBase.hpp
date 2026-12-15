@@ -2,60 +2,73 @@
 
 #include <redoxi_dnn_models/redoxi_dnn_models.hpp>
 #include <redoxi_inference/redoxi_inference.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8ModelTypes.hpp>
+#include <redoxi_dnn_models/yolo/YoloModelTypes.hpp>
 #include <redoxi_dnn_models/detection_types.hpp>
 #include <opencv2/opencv.hpp>
 
-namespace redoxi_works::inference::yolo8
+namespace redoxi_works::inference::yolo
 {
 namespace det_types = redoxi_works::inference::detection::types;
-class Yolo8ModelBase : public RedoxiModelInference
+/** @brief Shared image preparation, backend lifetime and port handling for YOLO models. */
+class YoloModelBase : public RedoxiModelInference
 {
   public:
     // output types
     using Keypoint_t = det_types::Keypoint;
     using DetectedObject_t = det_types::DetectedObject;
     using SingleImageOutput_t = det_types::SingleImageOutput;
-    using InitConfig_t = Yolo8ModelConfig;
+    using InitConfig_t = YoloModelConfig;
     using OutputConfig_t = PostprocessorConfig;
 
   public:
-    Yolo8ModelBase();
+    /** @brief Default postprocessing for detectors that use overlap suppression. */
+    static OutputConfig_t default_output_config() { return {}; }
+    /** @brief Family-specific validation hook for node runtime changes. */
+    static void validate_output_config(const OutputConfig_t &) {}
+
+    /** @brief Prepare reusable image processing state. */
+    YoloModelBase();
+    /** @brief Allocate a typed model configuration. */
     virtual KeyValueStore::Ptr create_init_params() override;
+    /** @brief Create independent input, output and geometry storage for one request. */
     virtual InferenceInOutData::Ptr create_inference_inout_data() override;
+    /** @brief Return image input metadata. */
     virtual ModelPortInfo::ConstPtrMap get_input_port_infos() const override;
+    /** @brief Return the backend’s native output ports. */
     virtual ModelPortInfo::ConstPtrMap get_output_port_infos() const override;
+    /** @brief Open and validate a candidate before replacing the current backend. */
     virtual int open(KeyValueStore::Ptr params) override;
+    /** @brief Return whether the backend is ready. */
     virtual bool is_open() const override;
+    /** @brief Release the current backend and metadata. */
     virtual int close() override;
     /** @brief Return effective RDK model metadata or the wrapper's initialization settings. */
     virtual KeyValueStore::ConstPtr get_model_metadata() const override;
     /** @brief Return effective RDK runtime metadata or the wrapper's initialization settings. */
     virtual KeyValueStore::ConstPtr get_inference_metadata() const override;
+    /** @brief Run a prepared request on the selected device. */
     virtual int do_inference(InferenceInOutData::Ptr inout_data) override;
 
   public:
-    // Yolo8Pose specific
-
-    // process the images, and set the data to the model input
-    // image format follows the ros2 sensor_msgs::image_encodings convention
-    // can be "rgb8" or "bgr8" or "mono8", all images must be of the same format
+    /** @brief Resize and pad equally sized rgb8, bgr8 or mono8 images and store request geometry. */
     virtual int set_input_images(InferenceInOutData::Ptr model_inout_data,
                                  const std::vector<cv::Mat> &images,
                                  const std::string &image_format);
 
-    // postprocess the model output, and get the detections
+    /** @brief Decode backend outputs into source-relative detections for each image. */
     virtual std::vector<SingleImageOutput_t> get_output_detections(
         InferenceInOutData::Ptr model_inout_data,
         const OutputConfig_t &config) const = 0;
 
+    /** @brief Return the element type of the image tensor. */
     virtual std::string get_model_input_dtype() const;
 
-    // get the shape and format of the model input
+    /** @brief Return image dimensions and the expected tensor layout. */
     virtual std::tuple<std::array<int64_t, 4>, inference::TensorFormat> get_model_input_shape() const;
 
-    // get the shape of the model output in (batch_size, num_values, num_boxes)
+    /** @brief Return the decoded tensor dimensions for this model. */
     virtual std::array<int64_t, 3> get_model_output_shape() const;
+    /** @brief Return the decoded element type. */
     virtual std::string get_model_output_dtype() const;
 
   protected:
@@ -83,11 +96,5 @@ class Yolo8ModelBase : public RedoxiModelInference
 
     KeyValueStore::ConstPtr m_model_metadata;
     KeyValueStore::ConstPtr m_inference_metadata;
-
-    // model-specific parameters, tied to ultralytics yolov8 architecture
-    // int64_t m_num_classes{-1};                // number of classes, different for each model
-    // int64_t m_dfl_reg_max{16};                // number of distribution focal loss (DFL) regression channels
-    // std::vector<int64_t> m_stride{8, 16, 32}; // stride of the model
 };
-
-} // namespace redoxi_works::inference::yolo8
+} // namespace redoxi_works::inference::yolo

@@ -3,12 +3,15 @@ import redoxi_common_py.configs.base_node as baseNodeCfg
 
 from redoxi_common_py.configs.async_ports import *
 import redoxi_common_py.configs.async_ports as portCfg
-from typing import Any, Literal
 
-try:
-    from attrs import define, field, asdict
-except ImportError:
-    from attr import define, field, asdict
+from yolo_common.configs import (
+    DetectionRequestConfig,
+    ImageRequestConfig,
+    ModelPostprocessConfig,
+    YoloModelInitConfig as Yolo8ModelInitConfig,
+    YoloModelNodeConfig as Yolo8ModelNodeConfig,
+    YoloModelRuntimeConfig as Yolo8ModelRuntimeConfig,
+)
 
 ExampleDetectionModelConfig = {
     "declare_params": {},
@@ -93,66 +96,3 @@ __all__ = (
     + baseNodeCfg.__all__
     + portCfg.__all__
 )
-
-
-@define(kw_only=True)
-class ModelPostprocessConfig(JsonConvertible):
-    conf_threshold: float = field(default=0.25)
-    iou_threshold: float = field(default=0.45)
-    selected_class_ids: list[int] = field(default=None)
-
-
-@define(kw_only=True)
-class ImageRequestConfig(JsonConvertible):
-    """
-    ImageRequestConfig is used to configure the image request configuration.
-
-    input_port_config:
-        action type:  redoxi_public_msgs/action/ProcessFrame_Goal
-    output_port_config:
-        action type:  redoxi_public_msgs/action/ProcessDetections_Goal
-    """
-
-    input_port_config: InputPortConfig | None = field(default=None)
-    output_port_config: OutputPortConfig | None = field(default=None)
-    output_enqueue_policy: DeliveryPolicy | None = field(default=None)
-
-
-@define(kw_only=True)
-class DetectionRequestConfig(JsonConvertible):
-    input_port_config: InputPortConfig | None = field(default=None)
-
-
-@define(kw_only=True)
-class Yolo8ModelInitConfig(BaseRosNodeInitConfig):
-    """
-    Yolo8ModelInitConfig is used to configure the YOLOv8 model initialization.
-
-    detection request port:
-        action type:  redoxi_public_msgs/action/ProcessDetectionsByFrame_Goal
-    image request port:
-        input_port_config:
-            action type:  redoxi_public_msgs/action/ProcessFrame_Goal
-        output_port_config:
-            action type:  redoxi_public_msgs/action/ProcessDetections_Goal
-    """
-
-    model_configs: list[ModelConfig] = field(factory=list)
-    detection_request_config: DetectionRequestConfig | None = field(default=None)
-    image_request_config: ImageRequestConfig | None = field(default=None)
-    publish_visualization_topic: str | None = field(default=None)
-    publish_probe_detection_done_topic: str | None = field(default=None)
-
-
-@define(kw_only=True)
-class Yolo8ModelRuntimeConfig(BaseRosNodeRuntimeConfig):
-    enable_blocking_mode: bool = field(default=False)
-    model_output_config: ModelPostprocessConfig = field(factory=ModelPostprocessConfig)
-    enable_visualization: bool = field(default=False)
-    enable_performance_probe: bool = field(default=False)
-
-
-@define(kw_only=True)
-class Yolo8ModelNodeConfig(BaseRosNodeConfig):
-    init_config: Yolo8ModelInitConfig = field(factory=Yolo8ModelInitConfig)
-    runtime_config: Yolo8ModelRuntimeConfig = field(factory=Yolo8ModelRuntimeConfig)

@@ -1,10 +1,9 @@
 #include <redoxi_dnn_models/_pch.hpp>
 
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8ModelBase.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8Preprocessor.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8Postprocessor.hpp>
-#include <redoxi_dnn_models/yolo8/Yolo8ModelBaseImpl.hpp>
+#include <redoxi_dnn_models/yolo/YoloModelBase.hpp>
+#include <redoxi_dnn_models/yolo/YoloPreprocessor.hpp>
+#include <redoxi_dnn_models/yolo/YoloModelBaseImpl.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 #include <filesystem>
@@ -17,20 +16,20 @@
 
 
 namespace fs = std::filesystem;
-namespace redoxi_works::inference::yolo8
+namespace redoxi_works::inference::yolo
 {
 
-Yolo8ModelBase::Yolo8ModelBase()
+YoloModelBase::YoloModelBase()
     : m_impl(std::make_shared<Impl>())
 {
 }
 
-KeyValueStore::Ptr Yolo8ModelBase::create_init_params()
+KeyValueStore::Ptr YoloModelBase::create_init_params()
 {
     return std::make_shared<InitConfig_t>();
 }
 
-InferenceInOutData::Ptr Yolo8ModelBase::create_inference_inout_data()
+InferenceInOutData::Ptr YoloModelBase::create_inference_inout_data()
 {
     if (m_model) {
         return m_model->create_inference_inout_data();
@@ -38,7 +37,7 @@ InferenceInOutData::Ptr Yolo8ModelBase::create_inference_inout_data()
     return nullptr;
 }
 
-ModelPortInfo::ConstPtrMap Yolo8ModelBase::get_input_port_infos() const
+ModelPortInfo::ConstPtrMap YoloModelBase::get_input_port_infos() const
 {
     if (m_model) {
         return m_model->get_input_port_infos();
@@ -46,7 +45,7 @@ ModelPortInfo::ConstPtrMap Yolo8ModelBase::get_input_port_infos() const
     return {};
 }
 
-ModelPortInfo::ConstPtrMap Yolo8ModelBase::get_output_port_infos() const
+ModelPortInfo::ConstPtrMap YoloModelBase::get_output_port_infos() const
 {
     if (m_model) {
         return m_model->get_output_port_infos();
@@ -54,12 +53,12 @@ ModelPortInfo::ConstPtrMap Yolo8ModelBase::get_output_port_infos() const
     return {};
 }
 
-int Yolo8ModelBase::open(KeyValueStore::Ptr params)
+int YoloModelBase::open(KeyValueStore::Ptr params)
 {
     // Open the model with provided parameters
     auto _params = std::dynamic_pointer_cast<InitConfig_t>(params);
     if (!_params) {
-        RDX_RAISE_ERROR("Invalid parameters, expected Yolo8ModelConfig");
+        RDX_RAISE_ERROR("Invalid parameters, expected YoloModelConfig");
     }
     _params->validate();
     validate_model_config(*_params);
@@ -153,11 +152,11 @@ int Yolo8ModelBase::open(KeyValueStore::Ptr params)
     return 0;
 }
 
-void Yolo8ModelBase::validate_model_config(const InitConfig_t &) const
+void YoloModelBase::validate_model_config(const InitConfig_t &) const
 {
 }
 
-void Yolo8ModelBase::validate_output_ports(
+void YoloModelBase::validate_output_ports(
     ModelPortInfo::ConstPtr,
     const ModelPortInfo::ConstPtrMap &output_ports) const
 {
@@ -175,14 +174,14 @@ void Yolo8ModelBase::validate_output_ports(
     }
 }
 
-bool Yolo8ModelBase::is_open() const
+bool YoloModelBase::is_open() const
 {
     if (!m_model)
         return false;
     return m_model->is_open();
 }
 
-int Yolo8ModelBase::close()
+int YoloModelBase::close()
 {
     const int status = m_model ? m_model->close() : 0;
     m_model.reset();
@@ -199,17 +198,17 @@ int Yolo8ModelBase::close()
     return status;
 }
 
-KeyValueStore::ConstPtr Yolo8ModelBase::get_model_metadata() const
+KeyValueStore::ConstPtr YoloModelBase::get_model_metadata() const
 {
     return m_model_metadata;
 }
 
-KeyValueStore::ConstPtr Yolo8ModelBase::get_inference_metadata() const
+KeyValueStore::ConstPtr YoloModelBase::get_inference_metadata() const
 {
     return m_inference_metadata;
 }
 
-int Yolo8ModelBase::do_inference(InferenceInOutData::Ptr inout_data)
+int YoloModelBase::do_inference(InferenceInOutData::Ptr inout_data)
 {
     // just dispatch to the inner model
     if (!m_model)
@@ -217,7 +216,7 @@ int Yolo8ModelBase::do_inference(InferenceInOutData::Ptr inout_data)
     return m_model->do_inference(inout_data);
 }
 
-int Yolo8ModelBase::set_input_images(InferenceInOutData::Ptr model_inout_data,
+int YoloModelBase::set_input_images(InferenceInOutData::Ptr model_inout_data,
                                      const std::vector<cv::Mat> &images,
                                      const std::string &image_format)
 {
@@ -257,9 +256,9 @@ int Yolo8ModelBase::set_input_images(InferenceInOutData::Ptr model_inout_data,
     if (images.empty()) {
         RDX_RAISE_ERROR("No input images provided");
     }
-    if (expected_num_channels != yolo8::Yolo8Preprocessor::ModelInputNumChannels) {
+    if (expected_num_channels != yolo::YoloPreprocessor::ModelInputNumChannels) {
         RDX_RAISE_ERROR("Unsupported model input channel count: expected {}, got {}",
-                        yolo8::Yolo8Preprocessor::ModelInputNumChannels, expected_num_channels);
+                        yolo::YoloPreprocessor::ModelInputNumChannels, expected_num_channels);
     }
     int64_t batch_size = (int64_t)images.size();
 
@@ -272,7 +271,7 @@ int Yolo8ModelBase::set_input_images(InferenceInOutData::Ptr model_inout_data,
     }
 
     // saves the preprocess info for each image
-    yolo8::ImagePreprocessInfo::List preprocess_info(batch_size);
+    yolo::ImagePreprocessInfo::List preprocess_info(batch_size);
 
     const cv::Size model_input_size(static_cast<int>(expected_width), static_cast<int>(expected_height));
     const cv::Size dst_roi_size = image_utils::compute_resize_to_fit_and_keep_aspect_ratio(
@@ -294,7 +293,7 @@ int Yolo8ModelBase::set_input_images(InferenceInOutData::Ptr model_inout_data,
     {
         std::lock_guard<std::mutex> lock(m_impl->preprocess_mutex);
         if (m_impl->configured_input_size != model_input_size) {
-            yolo8::Yolo8PreprocessorConfig config;
+            yolo::YoloPreprocessorConfig config;
             config.model_input_image_size = model_input_size;
             m_impl->preprocessor.init(config);
             m_impl->configured_input_size = model_input_size;
@@ -373,7 +372,7 @@ int Yolo8ModelBase::set_input_images(InferenceInOutData::Ptr model_inout_data,
     return 0;
 }
 
-std::tuple<std::array<int64_t, 4>, inference::TensorFormat> Yolo8ModelBase::get_model_input_shape() const
+std::tuple<std::array<int64_t, 4>, inference::TensorFormat> YoloModelBase::get_model_input_shape() const
 {
     std::array<int64_t, 4> shape{0, 0, 0, 0};
     auto shape_vec = m_model_input_info->get_shape();
@@ -384,12 +383,12 @@ std::tuple<std::array<int64_t, 4>, inference::TensorFormat> Yolo8ModelBase::get_
     return std::make_tuple(shape, m_model_input_info->get_tensor_format());
 }
 
-std::string Yolo8ModelBase::get_model_input_dtype() const
+std::string YoloModelBase::get_model_input_dtype() const
 {
     return m_model_input_info->get_dtype_str();
 }
 
-std::array<int64_t, 3> Yolo8ModelBase::get_model_output_shape() const
+std::array<int64_t, 3> YoloModelBase::get_model_output_shape() const
 {
     std::array<int64_t, 3> shape{0, 0, 0};
     if (!m_model_output_info) {
@@ -400,7 +399,7 @@ std::array<int64_t, 3> Yolo8ModelBase::get_model_output_shape() const
     return shape;
 }
 
-std::string Yolo8ModelBase::get_model_output_dtype() const
+std::string YoloModelBase::get_model_output_dtype() const
 {
     if (!m_model_output_info) {
         RDX_RAISE_ERROR("Decoded output metadata is unavailable; model is closed or has raw outputs");
@@ -408,4 +407,4 @@ std::string Yolo8ModelBase::get_model_output_dtype() const
     return m_model_output_info->get_dtype_str();
 }
 
-} // namespace redoxi_works::inference::yolo8
+} // namespace redoxi_works::inference::yolo

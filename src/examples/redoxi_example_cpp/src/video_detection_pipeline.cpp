@@ -177,7 +177,7 @@ detection_node_params::NodeConfig_t create_detection_node_config()
     configs::NodeConfig_t config;
 
     // model path, in this case it is onnx model file
-    // for this case, see Yolo8ModelConfig class, in Yolo8ModelTypes.hpp
+    // for this case, see YoloModelConfig class, in YoloModelTypes.hpp
     auto model_config = std::make_shared<configs::Node_t::InitConfig_t::ModelConfig_t>();
     model_config->set_string(rdx::inference::common_config_keys::ModelPath, configs::model_path.string());
     model_config->set_string(rdx::inference::common_config_keys::DeviceType, rdx::inference::common_device_types::CUDA);
