@@ -9,7 +9,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_ros REQUIRED)
 
-find_package(yolo_common REQUIRED)
+find_package(pose_common REQUIRED)
 find_package(redoxi_inference REQUIRED)
 find_package(redoxi_dnn_models REQUIRED)
 find_package(redoxi_common_nodes REQUIRED)
@@ -32,7 +32,7 @@ target_include_directories(
 target_compile_definitions(yolo8_series PRIVATE "YOLO8_SERIES_BUILDING_LIBRARY")
 target_precompile_headers(yolo8_series PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/${PROJECT_NAME}/_pch.hpp)
 
-ament_target_dependencies(yolo8_series PUBLIC yolo_common redoxi_inference
+ament_target_dependencies(yolo8_series PUBLIC pose_common redoxi_inference
                           redoxi_dnn_models redoxi_common_nodes json_struct)
 
 install(DIRECTORY include/ DESTINATION include)
@@ -69,7 +69,7 @@ if(BUILD_TESTING)
   ament_lint_auto_find_test_dependencies()
 endif()
 
-ament_export_dependencies(yolo_common redoxi_inference redoxi_dnn_models
+ament_export_dependencies(pose_common redoxi_inference redoxi_dnn_models
                           redoxi_common_nodes json_struct)
 
 ament_export_include_directories(include)

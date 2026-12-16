@@ -1,6 +1,5 @@
 #include <redoxi_dnn_models/_pch.hpp>
 #include <redoxi_dnn_models/yolo26/Yolo26PoseModel.hpp>
-#include <redoxi_dnn_models/yolo/YoloModelBaseImpl.hpp>
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <algorithm>
 #include <cmath>
@@ -122,13 +121,13 @@ types::SingleImageOutput::List Yolo26PoseModel::get_output_detections(
     validate_output_config(config);
     if (!is_open() || !request || request->get_owner() != m_model.get())
         throw std::invalid_argument("Expected a YOLO26 request from the current backend");
-    const auto info = request->get_any_data(Impl::PreprocessInfoKey);
+    const auto info = request->get_any_data(PreprocessInfoKey);
     if (!info) throw std::invalid_argument("Missing YOLO26 preprocessing geometry");
     const auto &geometry = std::any_cast<const types::ImagePreprocessInfo::List &>(*info);
     if (geometry.size() != 1) throw std::invalid_argument("YOLO26 requires one submitted image");
     auto people = decode(request, config.conf_threshold);
     types::SingleImageOutput::List result;
-    result.emplace_back(yolo::restore_pose_coordinates(std::move(people), geometry.front()));
+    result.emplace_back(pose::restore_pose_coordinates(std::move(people), geometry.front()));
     return result;
 }
 } // namespace redoxi_works::inference::yolo26

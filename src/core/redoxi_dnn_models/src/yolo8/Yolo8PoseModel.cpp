@@ -3,12 +3,11 @@
 
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8PoseModel.hpp>
-#include <redoxi_dnn_models/yolo/PoseGeometry.hpp>
+#include <redoxi_dnn_models/pose/PoseGeometry.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <redoxi_common_cpp/image_proc/utils.hpp>
 #include <redoxi_dnn_models/yolo/YoloPreprocessor.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8Postprocessor.hpp>
-#include <redoxi_dnn_models/yolo/YoloModelBaseImpl.hpp>
 
 namespace redoxi_works::inference::yolo8
 {
@@ -40,7 +39,7 @@ det_types::SingleImageOutput::List
     RDX_INFO_DEV(nullptr, __func__, "Output tensor shape: ({},{},{})", tensor_shape[0], tensor_shape[1], tensor_shape[2]);
 
     // get preprocess info
-    auto any_data = model_inout_data->get_any_data(Impl::PreprocessInfoKey);
+    auto any_data = model_inout_data->get_any_data(PreprocessInfoKey);
     if (!any_data) {
         RDX_RAISE_ERROR("Preprocess info not found");
     }
@@ -58,7 +57,7 @@ det_types::SingleImageOutput::List
 
 const std::vector<std::pair<int, int>> &Yolo8PoseModel::get_keypoint_connections()
 {
-    return yolo::coco_pose_connections();
+    return pose::coco_pose_connections();
 }
 
 void Yolo8PoseModel::validate_output_ports(ModelPortInfo::ConstPtr input,
@@ -112,7 +111,7 @@ void apply_pose_nms_and_restore(
         detections = std::move(filtered_detections);
     }
 
-    *output_result = yolo::restore_pose_coordinates(std::move(detections), preprocess_info);
+    *output_result = pose::restore_pose_coordinates(std::move(detections), preprocess_info);
 }
 } // namespace
 

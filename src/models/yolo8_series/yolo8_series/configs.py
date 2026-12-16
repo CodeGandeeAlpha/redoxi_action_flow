@@ -4,13 +4,13 @@ import redoxi_common_py.configs.base_node as baseNodeCfg
 from redoxi_common_py.configs.async_ports import *
 import redoxi_common_py.configs.async_ports as portCfg
 
-from yolo_common.configs import (
+from pose_common.configs import (
     DetectionRequestConfig,
     ImageRequestConfig,
     ModelPostprocessConfig,
-    YoloModelInitConfig as Yolo8ModelInitConfig,
-    YoloModelNodeConfig as Yolo8ModelNodeConfig,
-    YoloModelRuntimeConfig as Yolo8ModelRuntimeConfig,
+    PoseModelInitConfig as Yolo8ModelInitConfig,
+    PoseModelNodeConfig as Yolo8ModelNodeConfig,
+    PoseModelRuntimeConfig as Yolo8ModelRuntimeConfig,
 )
 
 ExampleDetectionModelConfig = {

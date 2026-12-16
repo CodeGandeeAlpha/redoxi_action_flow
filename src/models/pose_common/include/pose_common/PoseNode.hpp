@@ -1,15 +1,15 @@
 #pragma once
 
-#include <yolo_common/YoloBaseNode.hpp>
-#include <redoxi_dnn_models/yolo/PoseGeometry.hpp>
+#include <pose_common/DetectorNode.hpp>
+#include <redoxi_dnn_models/pose/PoseGeometry.hpp>
 
-namespace redoxi_works::model_nodes::yolo
+namespace redoxi_works::model_nodes::pose
 {
 /** @brief Publish the same COCO connections on both pose delivery paths. */
-template <YoloModelConcept TModel>
-class YoloPoseNode : public YoloBaseNode<TModel>
+template <PoseModelConcept TModel>
+class PoseNode : public DetectorNode<TModel>
 {
-    using Base = YoloBaseNode<TModel>;
+    using Base = DetectorNode<TModel>;
   public:
     using typename Base::ByDetectionRequest;
     using typename Base::ByImageRequest;
@@ -44,7 +44,7 @@ class YoloPoseNode : public YoloBaseNode<TModel>
 #ifndef RDX_DISABLE_DEBUG
         Base::_draw_visualization(canvas, detections);
         for (const auto &det : detections.objects) {
-            for (const auto &[a, b] : inference::yolo::coco_pose_connections()) {
+            for (const auto &[a, b] : inference::pose::coco_pose_connections()) {
                 const auto &p = det.keypoints.at(a).xy;
                 const auto &q = det.keypoints.at(b).xy;
                 cv::line(canvas, cv::Point(p[0], p[1]), cv::Point(q[0], q[1]), cv::Scalar(0, 255, 0), 2);
@@ -62,7 +62,7 @@ class YoloPoseNode : public YoloBaseNode<TModel>
     {
         static const auto edges = [] {
             std::vector<int64_t> values;
-            for (const auto &[a, b] : inference::yolo::coco_pose_connections()) {
+            for (const auto &[a, b] : inference::pose::coco_pose_connections()) {
                 values.push_back(a);
                 values.push_back(b);
             }
@@ -71,4 +71,4 @@ class YoloPoseNode : public YoloBaseNode<TModel>
         for (auto &detection : detections) detection.keypoints.keypoint_edges = edges;
     }
 };
-} // namespace redoxi_works::model_nodes::yolo
+} // namespace redoxi_works::model_nodes::pose

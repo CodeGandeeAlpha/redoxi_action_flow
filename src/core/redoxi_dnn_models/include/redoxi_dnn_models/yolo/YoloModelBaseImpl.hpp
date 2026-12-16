@@ -2,7 +2,6 @@
 
 #include <redoxi_dnn_models/yolo/YoloModelBase.hpp>
 #include <redoxi_dnn_models/yolo/YoloPreprocessor.hpp>
-#include <pluginlib/class_loader.hpp>
 #include <cstdint>
 #include <mutex>
 #include <vector>
@@ -35,16 +34,6 @@ struct YoloModelBase::Impl {
             return !(*this == other);
         }
     };
-
-    Impl()
-        : loader("redoxi_inference", "redoxi_works::inference::RedoxiModelInference")
-    {
-    }
-
-    // keep the loader alive during the lifetime of the class
-    pluginlib::ClassLoader<RedoxiModelInference> loader;
-
-    inline static const std::string PreprocessInfoKey = "preprocess_info";
 
     // Guarded reusable preprocessing buffers owned by this model instance
     std::mutex preprocess_mutex;

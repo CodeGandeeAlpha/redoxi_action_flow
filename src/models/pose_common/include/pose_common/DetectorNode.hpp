@@ -6,12 +6,11 @@
 #include <tbb/task_group.h>
 
 #include <std_msgs/msg/string.hpp>
-#include <sensor_msgs/image_encodings.hpp>
 
-#include <any>
-#include <array>
 #include <cstdint>
-#include <yolo_common/YoloBaseTypes.hpp>
+#include <map>
+#include <stdexcept>
+#include <pose_common/DetectorTypes.hpp>
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <redoxi_public_msgs/msg/detection.hpp>
@@ -24,18 +23,26 @@
 #include <redoxi_common_nodes/port_handlers/PullProcessReplyHandler.hpp>
 
 
-namespace redoxi_works::model_nodes::yolo
+namespace redoxi_works::model_nodes::pose
 {
 
-/** @brief Lifecycle and request handling shared by YOLO detector families. */
-template <YoloModelConcept TModel>
-class YoloBaseNode : public common_nodes::StartStopNode
+/** @brief Lifecycle and request handling shared by detector families. */
+template <PoseModelConcept TModel>
+class DetectorNode : public common_nodes::StartStopNode
 {
   public:
-    inline static constexpr const char *RequiredImageEncoding = sensor_msgs::image_encodings::RGB8;
+    /** @brief Interpret a shared image using its source encoding unless the model fixes it. */
+    static std::string image_encoding(const redoxi_public_msgs::msg::Frame &frame)
+    {
+        if constexpr (requires { TModel::RosImageEncoding; }) {
+            return TModel::RosImageEncoding;
+        }
+        return frame.metadata.encoding.empty() ? frame.raw_image.encoding : frame.metadata.encoding;
+    }
 
   public:
     using InferenceModel_t = TModel;
+    /** @brief Port and message types for the detection reply action. */
     struct ByDetectionRequest {
         using InputPort_t = DetectionRequestInputPort;
         using InputAction_t = typename InputPort_t::ActionType_t;
@@ -45,6 +52,7 @@ class YoloBaseNode : public common_nodes::StartStopNode
         using InputActionResult_t = typename InputPort_t::ActionResult_t;
     };
 
+    /** @brief Port and message types for asynchronous image delivery. */
     struct ByImageRequest {
         using InputPort_t = ImageRequestInputPort;
         using InputAction_t = typename InputPort_t::ActionType_t;
@@ -70,21 +78,25 @@ class YoloBaseNode : public common_nodes::StartStopNode
 
   public:
     using BaseNode_t::BaseNode_t;
-    explicit YoloBaseNode(const std::string &node_name,
-                                   const std::string &ros_namespace,
-                                   const rclcpp::NodeOptions &options = rclcpp::NodeOptions());
-    explicit YoloBaseNode(const std::string &node_name,
-                                   const rclcpp::NodeOptions &options = rclcpp::NodeOptions())
-        : YoloBaseNode(node_name, "", options)
+    /** @brief Construct a named detector in an explicit ROS namespace. */
+    explicit DetectorNode(const std::string &node_name,
+                          const std::string &ros_namespace,
+                          const rclcpp::NodeOptions &options = rclcpp::NodeOptions());
+    /** @brief Construct a named detector in the default namespace. */
+    explicit DetectorNode(const std::string &node_name,
+                          const rclcpp::NodeOptions &options = rclcpp::NodeOptions())
+        : DetectorNode(node_name, "", options)
     {
     }
 
-    explicit YoloBaseNode(const rclcpp::NodeOptions &options = rclcpp::NodeOptions())
-        : YoloBaseNode("YoloBaseNode", "", options)
+    /** @brief Construct a composable detector with default naming. */
+    explicit DetectorNode(const rclcpp::NodeOptions &options = rclcpp::NodeOptions())
+        : DetectorNode("DetectorNode", "", options)
     {
     }
 
-    virtual ~YoloBaseNode() noexcept;
+    /** @brief Stop processing before releasing the request resources. */
+    virtual ~DetectorNode() noexcept;
 
   protected:
     // from base class
@@ -114,6 +126,12 @@ class YoloBaseNode : public common_nodes::StartStopNode
 
     //! extract image from source data
     virtual int _extract_image(cv::Mat *output, const std::shared_ptr<typename ByImageRequest::InputSourceData_t> &source_data);
+
+    /** @brief Fail unreadable frames but allow empty control messages through both request routes. */
+    int _extract_and_infer(cv::Mat &image, DetectionResult_t &result,
+                           const redoxi_public_msgs::msg::Frame &frame,
+                           const InferenceResource_t &resource,
+                           std::optional<UUIDType> msg_uuid = std::nullopt);
 
     //! create a new pull process send handler for image request
     virtual int _create_image_request_handler(const RuntimeConfig_t &runtime_config);
@@ -150,7 +168,7 @@ class YoloBaseNode : public common_nodes::StartStopNode
 
   private:
     struct Impl {
-        using Node_t = YoloBaseNode;
+        using Node_t = DetectorNode;
         Impl() = default;
 
         // this limits the number of inference resources, like GPU, NPU
@@ -178,13 +196,15 @@ class YoloBaseNode : public common_nodes::StartStopNode
     int _extract_image(cv::Mat *output, const redoxi_public_msgs::msg::Frame &frame_msg);
     int _do_inference(DetectionResult_t *output_result,
                       const cv::Mat &input_image,
+                      const std::string &encoding,
                       const InferenceResource_t &resource,
                       std::optional<UUIDType> msg_uuid = std::nullopt);
     void _close_all_ports();
+    void _reset_failed_init();
 };
 
-template <YoloModelConcept TModel>
-YoloBaseNode<TModel>::YoloBaseNode(const std::string &node_name,
+template <PoseModelConcept TModel>
+DetectorNode<TModel>::DetectorNode(const std::string &node_name,
                                      const std::string &ros_namespace,
                                      const rclcpp::NodeOptions &options)
     : redoxi_works::common_nodes::StartStopNode(node_name, ros_namespace, options)
@@ -193,8 +213,8 @@ YoloBaseNode<TModel>::YoloBaseNode(const std::string &node_name,
 }
 
 
-template <YoloModelConcept TModel>
-YoloBaseNode<TModel>::~YoloBaseNode() noexcept
+template <PoseModelConcept TModel>
+DetectorNode<TModel>::~DetectorNode() noexcept
 {
     _stop_step_thread();
     try {
@@ -207,8 +227,8 @@ YoloBaseNode<TModel>::~YoloBaseNode() noexcept
     }
 }
 
-template <YoloModelConcept TModel>
-void YoloBaseNode<TModel>::_on_before_stop_step_thread()
+template <PoseModelConcept TModel>
+void DetectorNode<TModel>::_on_before_stop_step_thread()
 {
     if (m_detection_request_input_port) {
         m_detection_request_input_port->abort_pop();
@@ -224,8 +244,8 @@ void YoloBaseNode<TModel>::_on_before_stop_step_thread()
     }
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_start()
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_start()
 {
     // start the input port
     if (m_detection_request_input_port) {
@@ -249,8 +269,8 @@ int YoloBaseNode<TModel>::_start()
     return 0;
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_extract_image(cv::Mat *output,
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_extract_image(cv::Mat *output,
                                           const std::shared_ptr<typename ByDetectionRequest::InputSourceData_t> &source_data)
 {
     if (!output) {
@@ -261,8 +281,8 @@ int YoloBaseNode<TModel>::_extract_image(cv::Mat *output,
     return _extract_image(output, source_data->get_goal()->frame_bundle.primary_frame);
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_extract_image(cv::Mat *output,
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_extract_image(cv::Mat *output,
                                           const std::shared_ptr<typename ByImageRequest::InputSourceData_t> &source_data)
 {
     if (!output) {
@@ -273,8 +293,8 @@ int YoloBaseNode<TModel>::_extract_image(cv::Mat *output,
     return _extract_image(output, source_data->get_goal()->frame_bundle.primary_frame);
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_extract_image(cv::Mat *output,
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_extract_image(cv::Mat *output,
                                           const redoxi_public_msgs::msg::Frame &frame_msg)
 {
     if (!output) {
@@ -287,8 +307,25 @@ int YoloBaseNode<TModel>::_extract_image(cv::Mat *output,
     return fm.to_cv_image_shared(*output);
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_process_detection_result(typename ByImageRequest::OutputSourceData_t *output_source_data,
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_extract_and_infer(cv::Mat &image, DetectionResult_t &result,
+                                             const redoxi_public_msgs::msg::Frame &frame,
+                                             const InferenceResource_t &resource,
+                                             std::optional<UUIDType> msg_uuid)
+{
+    try {
+        RDX_PERF_SCOPE("det_extract_image");
+        if (_extract_image(&image, frame) != 0) return -1;
+    } catch (const std::exception &error) {
+        RDX_LOG_ERROR(this, __func__, true, "Detector image extraction failed: {}", error.what());
+        return -1;
+    }
+    if (image.empty()) return 0;
+    return _do_inference(&result, image, image_encoding(frame), resource, msg_uuid);
+}
+
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_process_detection_result(typename ByImageRequest::OutputSourceData_t *output_source_data,
                                                      const DetectionResult_t &det_result,
                                                      const typename ByImageRequest::InputSourceData_t &source_data,
                                                      const cv::Mat &input_image)
@@ -316,8 +353,8 @@ int YoloBaseNode<TModel>::_process_detection_result(typename ByImageRequest::Out
 }
 
 //! in detection request, convert the detection result to ROS message, for replying to client
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_process_detection_result(typename ByDetectionRequest::InputActionResult_t *output_action_result,
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_process_detection_result(typename ByDetectionRequest::InputActionResult_t *output_action_result,
                                                      const DetectionResult_t &det_result,
                                                      const typename ByDetectionRequest::InputSourceData_t &source_data,
                                                      const cv::Mat &input_image)
@@ -336,8 +373,8 @@ int YoloBaseNode<TModel>::_process_detection_result(typename ByDetectionRequest:
     return 0;
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &runtime_config)
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &runtime_config)
 {
     // TODO: handle the case where output port is nullptr but input port is valid
     // should still work
@@ -378,21 +415,10 @@ int YoloBaseNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &r
                 _rdx_in_goal.frame_bundle.primary_frame.metadata.frame_num,
                 ::redoxi_works::perf::to_uuid_array(to_boost_uuid(source_data->get_goal_uuid())));
 #endif
-            // extract image (zero-copy view; source_data keeps frame_msg alive across set_input_images)
             cv::Mat input_image;
-            int ret_extract_image = 0;
-            {
-                RDX_PERF_SCOPE("det_extract_image");
-                ret_extract_image = _extract_image(&input_image, source_data->get_goal()->frame_bundle.primary_frame);
-            }
-
-            // do inference
             DetectionResult_t det_result;
-            if (ret_extract_image == 0) {
-                //! Log the resource index using RDX_INFO_DEV
-                RDX_INFO_DEV(this, __func__, false, "Using inference resource index: {}", resource.index_in_pool);
-                _do_inference(&det_result, input_image, resource);
-            }
+            const auto &frame = source_data->get_goal()->frame_bundle.primary_frame;
+            if (_extract_and_infer(input_image, det_result, frame, resource) != 0) return -1;
 
             // create output request
             typename ByImageRequest::OutputSourceData_t o_source;
@@ -416,7 +442,7 @@ int YoloBaseNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &r
 
 #ifndef RDX_DISABLE_DEBUG
             // publish visualization
-            if (m_impl->pub_visualization && enable_visualization && ret_extract_image == 0) {
+            if (m_impl->pub_visualization && enable_visualization && !input_image.empty()) {
                 cv::Mat vis_canvas = input_image.clone();
                 _draw_visualization(vis_canvas, det_result);
                 const auto &encoding = source_data->get_goal()->frame_bundle.primary_frame.metadata.encoding;
@@ -448,8 +474,8 @@ int YoloBaseNode<TModel>::_create_image_request_handler(const RuntimeConfig_t &r
     return 0;
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_create_detection_request_handler(const RuntimeConfig_t &runtime_config)
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_create_detection_request_handler(const RuntimeConfig_t &runtime_config)
 {
     RDX_INFO_DEV(this, __func__, false, "{}", "Creating detection request handler");
     using ActionDataTrait_t = typename ByDetectionRequest::InputPort_t::ActionDataTrait_t;
@@ -493,33 +519,11 @@ int YoloBaseNode<TModel>::_create_detection_request_handler(const RuntimeConfig_
                 ::redoxi_works::perf::to_uuid_array(to_boost_uuid(source_data->get_goal_uuid())));
 #endif
 
-            // Extract image from input data (zero-copy view; source_data keeps frame_msg alive across set_input_images)
             cv::Mat input_image;
-
-            RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Extracting image from input data", msg_uuid_str);
-            int ret_extract_image = 0;
-            {
-                RDX_PERF_SCOPE("det_extract_image");
-                ret_extract_image = _extract_image(&input_image, source_data->get_goal()->frame_bundle.primary_frame);
-            }
-            if (ret_extract_image != 0) {
-                RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Failed to extract image from input data, error code: {}",
-                             msg_uuid_str, ret_extract_image);
-                return -1;
-            }
-
-            if (input_image.empty()) {
-                RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Extracted empty image, no detection will be done", msg_uuid_str);
-                return 0;
-            }
-
-            // Perform inference
             DetectionResult_t det_result;
-            auto ret_inference = _do_inference(&det_result, input_image, resource_token, msg_uuid);
-            if (ret_inference != 0) {
-                RDX_RAISE_ERROR("[f={}] [msg_uid={}] Failed to do inference, error code: {}",
-                                __func__, UUIDTrait::to_string(msg_uuid), ret_inference);
-            }
+            const auto &frame = source_data->get_goal()->frame_bundle.primary_frame;
+            if (_extract_and_infer(input_image, det_result, frame, resource_token, msg_uuid) != 0) return -1;
+            if (input_image.empty()) return 0;
 
             // Convert detections to ROS message
             _process_detection_result(output_action_result, det_result, *source_data, input_image);
@@ -561,15 +565,15 @@ int YoloBaseNode<TModel>::_create_detection_request_handler(const RuntimeConfig_
     return 0;
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_stop()
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_stop()
 {
     _close_all_ports();
     return 0;
 }
 
-template <YoloModelConcept TModel>
-void YoloBaseNode<TModel>::_close_all_ports()
+template <PoseModelConcept TModel>
+void DetectorNode<TModel>::_close_all_ports()
 {
     // stop the input port from receiving new goals
     if (m_detection_request_input_port) {
@@ -596,14 +600,14 @@ void YoloBaseNode<TModel>::_close_all_ports()
     }
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_do_inference(DetectionResult_t *output_result,
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_do_inference(DetectionResult_t *output_result,
                                          const cv::Mat &input_image,
+                                         const std::string &encoding,
                                          const InferenceResource_t &resource,
                                          std::optional<UUIDType> msg_uuid)
+try
 {
-    // FIXME: it looks like onnx inference has memory leak, need to investigate
-    // do inference
     auto model = resource.model;
     auto inout_data = resource.inout_data;
     auto config = std::dynamic_pointer_cast<RuntimeConfig_t>(m_runtime_config);
@@ -619,56 +623,53 @@ int YoloBaseNode<TModel>::_do_inference(DetectionResult_t *output_result,
 
     // inference
     RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Doing inference", msg_uuid_str);
-    // {
-    //     // print some statistics of the image
-    //     auto image_mean = cv::mean(input_image);
-    //     RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Image mean: ({},{},{})",
-    //                  msg_uuid_str, image_mean[0], image_mean[1], image_mean[2]);
-    //     cv::imwrite("/soft/workspace/code/redoxi_action_flow/tmp/output/frame.jpg", input_image);
-    // }
-    model->set_input_images(inout_data, {input_image}, RequiredImageEncoding);
-    model->do_inference(inout_data);
-#ifdef RDX_ENABLE_PERF_PROFILE
-    if (inout_data) {
-        auto perf_any = inout_data->get_any_data("_rdx_perf_breakdown");
-        if (perf_any) {
-            if (const auto *breakdown = std::any_cast<std::array<int64_t, 3>>(perf_any.get())) {
-                const int64_t now_ns = ::redoxi_works::perf::PerfProfiler::now_ns();
-                const int64_t unpack_start = now_ns - (*breakdown)[2];
-                const int64_t bpu_start = unpack_start - (*breakdown)[1];
-                const int64_t pack_start = bpu_start - (*breakdown)[0];
-                RDX_PERF_EVENT_EXPLICIT("det_rdk_pack_input", pack_start, (*breakdown)[0]);
-                RDX_PERF_EVENT_EXPLICIT("det_rdk_bpu_wait", bpu_start, (*breakdown)[1]);
-                RDX_PERF_EVENT_EXPLICIT("det_rdk_unpack_output", unpack_start, (*breakdown)[2]);
-            }
-        }
-    }
-#endif
+    if (model->set_input_images(inout_data, {input_image}, encoding) != 0)
+        throw std::runtime_error("Image preprocessing failed");
+    if (model->do_inference(inout_data) != 0)
+        throw std::runtime_error("Detector inference failed");
 
     // get result
     RDX_INFO_DEV(this, __func__, false, "[msg_uid={}] Getting inference result", msg_uuid_str);
     auto output_detections = model->get_output_detections(inout_data,
                                                           config->model_output_config);
 
-    // DO NOT return the resource here, although we do not need it anymore
-    // if goal reply is slower than inference (although unlikely), we will have a lot of pending reply requests
-    // m_impl->inference_resource_pool.push(inference_resource);
+    if (output_detections.size() != 1)
+        throw std::runtime_error("Expected one detector response per frame");
     if (output_result) {
-        *output_result = output_detections[0];
+        *output_result = std::move(output_detections.front());
     }
 
     return 0;
 }
+catch (const std::exception &error)
+{
+    // The action handlers abort the goal and return the lease on a nonzero result.
+    RDX_LOG_ERROR(this, __func__, true, "Detector request failed: {}", error.what());
+    return -1;
+}
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_update_runtime_config(std::shared_ptr<BaseRuntimeConfig_t> runtime_config)
+template <PoseModelConcept TModel>
+void DetectorNode<TModel>::_reset_failed_init()
+{
+    // No step thread is running yet. Release the partially filled bounded queue
+    // and any handlers or ports bound to this attempt before init() can retry.
+    m_impl = std::make_shared<Impl>();
+    m_detection_request_input_port.reset();
+    m_image_request_input_port.reset();
+    m_image_request_output_port.reset();
+    m_init_config.reset();
+}
+
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_update_runtime_config(std::shared_ptr<BaseRuntimeConfig_t> runtime_config)
+try
 {
     RDX_INFO_DEV(this, __func__, false, "{}", "Updating runtime config");
     (void)runtime_config;
 
     // initialize detection request handler
     auto config = std::dynamic_pointer_cast<RuntimeConfig_t>(runtime_config);
-    if (!config) throw std::invalid_argument("Invalid YOLO runtime configuration");
+    if (!config) throw std::invalid_argument("Invalid detector runtime configuration");
     TModel::validate_output_config(config->model_output_config);
 
     RDX_INFO_DEV(this, __func__, false, "{}", "Creating detection request handler");
@@ -679,13 +680,19 @@ int YoloBaseNode<TModel>::_update_runtime_config(std::shared_ptr<BaseRuntimeConf
     RDX_INFO_DEV(this, __func__, false, "{}", "Updating runtime config completed");
     return 0;
 }
+catch (...)
+{
+    _reset_failed_init();
+    throw;
+}
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_update_init_config(std::shared_ptr<BaseInitConfig_t> init_config)
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_update_init_config(std::shared_ptr<BaseInitConfig_t> init_config)
+try
 {
     auto config = std::dynamic_pointer_cast<InitConfig_t>(init_config);
     if (!config) {
-        RDX_RAISE_ERROR("[f={}] Failed to convert init config to YoloBaseNode::InitConfig_t", __func__);
+        RDX_RAISE_ERROR("[f={}] Failed to convert init config to DetectorNode::InitConfig_t", __func__);
     }
 
     // NOTE: create all input ports first, and then output ports
@@ -750,9 +757,14 @@ int YoloBaseNode<TModel>::_update_init_config(std::shared_ptr<BaseInitConfig_t> 
 
     return 0;
 }
+catch (...)
+{
+    _reset_failed_init();
+    throw;
+}
 
-template <YoloModelConcept TModel>
-void YoloBaseNode<TModel>::_draw_visualization(cv::Mat &canvas,
+template <PoseModelConcept TModel>
+void DetectorNode<TModel>::_draw_visualization(cv::Mat &canvas,
                                                 const DetectionResult_t &detections)
 {
 #ifndef RDX_DISABLE_DEBUG
@@ -766,8 +778,8 @@ void YoloBaseNode<TModel>::_draw_visualization(cv::Mat &canvas,
 #endif
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_process_detection_request()
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_process_detection_request()
 {
     if (!m_impl->work_then_reply_handler) {
         // no detection request handler, error, should not reach here
@@ -793,8 +805,8 @@ int YoloBaseNode<TModel>::_process_detection_request()
     }
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_process_image_request()
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_process_image_request()
 {
     if (!m_impl->work_then_send_handler) {
         // no image request handler, error, should not reach here
@@ -823,8 +835,8 @@ int YoloBaseNode<TModel>::_process_image_request()
     }
 }
 
-template <YoloModelConcept TModel>
-void YoloBaseNode<TModel>::_step()
+template <PoseModelConcept TModel>
+void DetectorNode<TModel>::_step()
 {
     // RDX_INFO_DEV(this, __func__, false, "{}", "Stepping");
     try {
@@ -839,8 +851,8 @@ void YoloBaseNode<TModel>::_step()
     }
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_create_inference_resource(
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_create_inference_resource(
     std::shared_ptr<typename InitConfig_t::ModelConfig_t> model_config,
     int replicas)
 {
@@ -852,7 +864,7 @@ int YoloBaseNode<TModel>::_create_inference_resource(
     {
         auto _init_params = std::dynamic_pointer_cast<typename InferenceModel_t::InitConfig_t>(model_init_params);
         if (!_init_params) {
-            RDX_RAISE_ERROR("Failed to cast model init params to YoloModelConfig");
+            RDX_RAISE_ERROR("Failed to cast model init params to PoseModelConfig");
         }
         *_init_params = *model_config;
     }
@@ -878,8 +890,8 @@ int YoloBaseNode<TModel>::_create_inference_resource(
     return 0;
 }
 
-template <YoloModelConcept TModel>
-int YoloBaseNode<TModel>::_create_all_inference_resources(
+template <PoseModelConcept TModel>
+int DetectorNode<TModel>::_create_all_inference_resources(
     const std::vector<std::shared_ptr<typename InitConfig_t::ModelConfig_t>> &model_configs)
 {
     RDX_INFO_DEV(this, __func__, false, "{}", "Starting to create inference resources");
@@ -895,10 +907,15 @@ int YoloBaseNode<TModel>::_create_all_inference_resources(
 
     RDX_INFO_DEV(this, __func__, false, "{}", "Counting replicas for each model config");
     // now fill the pool with inference resources
-    std::map<std::shared_ptr<typename InitConfig_t::ModelConfig_t>, int> model_config_to_replicas;
+    using ConfigPtr = std::shared_ptr<typename InitConfig_t::ModelConfig_t>;
+    // JSON decoding gives each replica a distinct pointer. Compare the complete
+    // configuration, including the decoder path, before sharing the model.
+    auto by_config = [](const ConfigPtr &a, const ConfigPtr &b) { return *a < *b; };
+    std::map<ConfigPtr, int, decltype(by_config)> model_config_to_replicas(by_config);
 
     // count the number of replicas for each model config
     for (const auto &model_config : model_configs) {
+        if (!model_config) throw std::invalid_argument("Null detector model configuration");
         model_config_to_replicas[model_config] += 1;
     }
 
@@ -918,4 +935,4 @@ int YoloBaseNode<TModel>::_create_all_inference_resources(
 }
 
 
-} // namespace redoxi_works::model_nodes::yolo
+} // namespace redoxi_works::model_nodes::pose

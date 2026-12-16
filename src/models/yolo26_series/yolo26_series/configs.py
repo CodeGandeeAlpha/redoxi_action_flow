@@ -1,18 +1,18 @@
 """Typed options for both one-to-one pose components."""
 
 from attrs import define, field
-from yolo_common.configs import (
+from pose_common.configs import (
     ModelPostprocessConfig,
-    YoloModelNodeConfig,
-    YoloModelRuntimeConfig,
+    PoseModelNodeConfig,
+    PoseModelRuntimeConfig,
 )
-from yolo_common.configs import (
-    YoloModelInitConfig as Yolo26ModelInitConfig,
+from pose_common.configs import (
+    PoseModelInitConfig as Yolo26ModelInitConfig,
 )
 
 
 @define(kw_only=True)
-class Yolo26ModelRuntimeConfig(YoloModelRuntimeConfig):
+class Yolo26ModelRuntimeConfig(PoseModelRuntimeConfig):
     """Keep overlapping people in one-to-one predictions."""
 
     model_output_config: ModelPostprocessConfig = field(
@@ -21,7 +21,7 @@ class Yolo26ModelRuntimeConfig(YoloModelRuntimeConfig):
 
 
 @define(kw_only=True)
-class Yolo26ModelNodeConfig(YoloModelNodeConfig):
+class Yolo26ModelNodeConfig(PoseModelNodeConfig):
     """Bundle the YOLO26 initialization and execution options."""
 
     init_config: Yolo26ModelInitConfig = field(factory=Yolo26ModelInitConfig)

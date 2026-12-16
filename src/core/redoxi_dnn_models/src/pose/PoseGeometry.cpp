@@ -1,7 +1,7 @@
 #include <redoxi_dnn_models/_pch.hpp>
-#include <redoxi_dnn_models/yolo/PoseGeometry.hpp>
+#include <redoxi_dnn_models/pose/PoseGeometry.hpp>
 
-namespace redoxi_works::inference::yolo
+namespace redoxi_works::inference::pose
 {
 const std::vector<std::pair<int, int>> &
     coco_pose_connections()
@@ -45,4 +45,4 @@ detection::types::SingleImageOutput restore_pose_coordinates(
     result.objects = std::move(detections);
     return result;
 }
-} // namespace redoxi_works::inference::yolo
+} // namespace redoxi_works::inference::pose

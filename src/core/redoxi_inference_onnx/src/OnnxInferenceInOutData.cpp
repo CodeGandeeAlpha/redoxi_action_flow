@@ -80,8 +80,16 @@ bool OnnxInferenceInOutData::_update_io_binding_output()
         m_io_binding = std::make_unique<Ort::IoBinding>(*session);
     }
 
-    // did we already bind all outputs?
+    // ORT can retain the previous concrete shape in an output binding.
+    // Dynamic outputs must be rebound to memory on every invocation.
     bool need_to_update_binding = false;
+    for (const auto &[name, port] : m_output_ports) {
+        const auto shape = port->get_port_info()->get_shape();
+        if (std::find(shape.begin(), shape.end(), -1) != shape.end()) {
+            need_to_update_binding = true;
+            break;
+        }
+    }
     bool reset_dirty_flag = false;
     {
         RDX_INFO_DEV(nullptr, __func__,
@@ -109,14 +117,17 @@ bool OnnxInferenceInOutData::_update_io_binding_output()
 
     // bind all outputs, if it has fixed shape and bind-to-tensor is requested, bind the tensor directly,
     // otherwise bind the memory info
+    m_io_binding->ClearBoundOutputs();
     m_output_port_bound_by_tensor.clear();
     RDX_INFO_DEV(nullptr, __func__, "{}", "Binding all output ports");
     for (auto &[port_name, port_data] : m_output_ports) {
         RDX_INFO_DEV(nullptr, __func__, "Binding output port: {}", port_name);
         auto dtype_str = port_data->get_dtype_str();
+        const auto declared_shape = port_data->get_port_info()->get_shape();
+        const bool fixed_shape = std::find(declared_shape.begin(), declared_shape.end(), -1) == declared_shape.end();
         if (dtype_str == "float32") {
             auto &tensor_data_f32 = std::get<MappedTensorData_f32>(port_data->m_tensor_data);
-            if (tensor_data_f32.has_data() && m_prefer_bind_output_tensor) {
+            if (fixed_shape && tensor_data_f32.has_data() && m_prefer_bind_output_tensor) {
                 RDX_INFO_DEV(nullptr, __func__, "Binding output port: {} (float32) with tensor", port_name);
                 auto ort_value = Ort::Value::CreateTensor<float>(
                     *tensor_data_f32.onnx_memory_info, tensor_data_f32.data->data(), tensor_data_f32.data->size(),
@@ -134,7 +145,7 @@ bool OnnxInferenceInOutData::_update_io_binding_output()
             }
         } else if (dtype_str == "uint8") {
             auto &tensor_data_u8 = std::get<MappedTensorData_u8>(port_data->m_tensor_data);
-            if (tensor_data_u8.has_data() && m_prefer_bind_output_tensor) {
+            if (fixed_shape && tensor_data_u8.has_data() && m_prefer_bind_output_tensor) {
                 RDX_INFO_DEV(nullptr, __func__, "Binding output port: {} (uint8) with tensor", port_name);
                 auto ort_value = Ort::Value::CreateTensor<uint8_t>(
                     *tensor_data_u8.onnx_memory_info, tensor_data_u8.data->data(), tensor_data_u8.data->size(),

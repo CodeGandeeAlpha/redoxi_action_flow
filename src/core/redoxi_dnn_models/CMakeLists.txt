@@ -11,6 +11,8 @@ find_package(ament_cmake_ros REQUIRED)
 find_package(redoxi_common_cpp REQUIRED)
 find_package(redoxi_inference REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+find_package(nlohmann_json REQUIRED)
 
 # uncomment the following section in order to fill in further dependencies
 # manually. find_package(<dependency> REQUIRED)
@@ -23,7 +25,10 @@ add_library(redoxi_dnn_models
   src/yolo8/Yolo8Postprocessor.cpp
   src/yolo8/Yolo8DetectionModel.cpp
   src/yolo/YoloModelBase.cpp
-  src/yolo/PoseGeometry.cpp
+  src/pose/PoseModelBase.cpp
+  src/rtmo/RtmoPoseModel.cpp
+  src/rtmo/RtmoRawPoseModel.cpp
+  src/pose/PoseGeometry.cpp
   src/yolo/RawPoseHeads.cpp
   src/yolo26/Yolo26PoseModel.cpp
   src/yolo26/Yolo26RawPoseModel.cpp
@@ -47,6 +52,7 @@ target_precompile_headers(redoxi_dnn_models PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 
 ament_target_dependencies(redoxi_dnn_models PUBLIC redoxi_common_cpp
                           redoxi_inference sensor_msgs)
+target_link_libraries(redoxi_dnn_models PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json)
 
 install(DIRECTORY include/ DESTINATION include)
 install(

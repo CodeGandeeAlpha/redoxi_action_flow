@@ -1,7 +1,7 @@
 #pragma once
 
 #include <redoxi_dnn_models/redoxi_dnn_models.hpp>
-#include <redoxi_dnn_models/yolo/YoloModelTypes.hpp>
+#include <redoxi_dnn_models/pose/PoseModelTypes.hpp>
 #include <redoxi_dnn_models/yolo/YoloPreprocessor.hpp>
 #include <array>
 #include <vector>
@@ -9,7 +9,7 @@
 namespace redoxi_works::inference::yolo8
 {
 using namespace detection::types;
-using yolo::PostprocessorConfig;
+using pose::PostprocessorConfig;
 
 /**
  * @brief Base postprocessor for YOLOv8 detection and pose models.

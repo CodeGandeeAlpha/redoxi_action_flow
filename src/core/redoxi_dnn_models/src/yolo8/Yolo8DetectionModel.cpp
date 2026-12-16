@@ -1,7 +1,6 @@
 #include <redoxi_dnn_models/_pch.hpp>
 
 #include <redoxi_dnn_models/yolo8/Yolo8DetectionModel.hpp>
-#include <redoxi_dnn_models/yolo/YoloModelBaseImpl.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8Postprocessor.hpp>
 #include <redoxi_dnn_models/yolo/YoloPreprocessor.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
@@ -42,7 +41,7 @@ std::vector<SingleImageOutput> Yolo8DetectionModel::get_output_detections(
     RDX_INFO_DEV(nullptr, __func__, "Output tensor shape: ({},{},{})", tensor_shape[0], tensor_shape[1], tensor_shape[2]);
 
     // get preprocess info
-    auto any_data = model_inout_data->get_any_data(Impl::PreprocessInfoKey);
+    auto any_data = model_inout_data->get_any_data(PreprocessInfoKey);
     if (!any_data) {
         RDX_RAISE_ERROR("Preprocess info not found");
     }

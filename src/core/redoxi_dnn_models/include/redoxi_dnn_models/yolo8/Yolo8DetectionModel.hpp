@@ -4,7 +4,7 @@
 #include <string>
 #include <redoxi_dnn_models/redoxi_dnn_models.hpp>
 #include <redoxi_dnn_models/yolo/YoloModelBase.hpp>
-#include <redoxi_dnn_models/yolo/YoloModelTypes.hpp>
+#include <redoxi_dnn_models/pose/PoseModelTypes.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8Postprocessor.hpp>
 namespace redoxi_works::inference::yolo8
 {

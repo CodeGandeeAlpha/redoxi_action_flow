@@ -16,23 +16,23 @@
 #include <redoxi_common_nodes/detection_ports/DetectionRequestInputPort.hpp>
 #include <redoxi_common_nodes/detection_ports/DetectionResponseOutputPort.hpp>
 #include <redoxi_common_nodes/image_ports/AsyncImageInputPort.hpp>
-#include <redoxi_dnn_models/yolo/YoloModelBase.hpp>
+#include <redoxi_dnn_models/pose/PoseModelBase.hpp>
 #include <redoxi_common_nodes/base_nodes/StartStopNode.hpp>
 
-namespace redoxi_works::model_nodes::yolo
+namespace redoxi_works::model_nodes::pose
 {
 
-/** @brief Model interface used by the shared YOLO action node. */
+/** @brief Model interface used by the shared detector action node. */
 template <typename T>
-concept YoloModelConcept = requires(T model)
+concept PoseModelConcept = requires(T model)
 {
-    requires std::derived_from<T, inference::yolo::YoloModelBase>;
+    requires std::derived_from<T, inference::pose::PoseModelBase>;
 
     typename T::InitConfig_t;
-    requires std::derived_from<typename T::InitConfig_t, inference::yolo::YoloModelConfig>;
+    requires std::derived_from<typename T::InitConfig_t, inference::pose::PoseModelConfig>;
 
     typename T::OutputConfig_t;
-    requires std::derived_from<typename T::OutputConfig_t, inference::yolo::PostprocessorConfig>;
+    requires std::derived_from<typename T::OutputConfig_t, inference::pose::PostprocessorConfig>;
 
     typename T::SingleImageOutput_t;
     requires std::derived_from<typename T::SingleImageOutput_t, inference::detection::types::SingleImageOutput>;
@@ -45,7 +45,7 @@ concept YoloModelConcept = requires(T model)
 };
 
 /** @brief One request buffer leased to one worker at a time. */
-template <YoloModelConcept TModel>
+template <PoseModelConcept TModel>
 struct InferenceResource {
     using Model_t = TModel;
     using ModelConfig_t = typename Model_t::InitConfig_t;
@@ -94,7 +94,7 @@ struct ImageRequestConfig {
 };
 
 /** @brief Detector resources and port settings. */
-template <YoloModelConcept TModel>
+template <PoseModelConcept TModel>
 struct InitConfig : public common_nodes::StartStopNode::InitConfig_t {
     virtual ~InitConfig() = default;
     using Model_t = TModel;
@@ -102,7 +102,7 @@ struct InitConfig : public common_nodes::StartStopNode::InitConfig_t {
     using DetectionRequestConfig_t = DetectionRequestConfig;
     using ImageRequestConfig_t = ImageRequestConfig;
 
-    // YOLO model configurations, different model will work concurrently
+    // Detector model configurations, different model will work concurrently
     // if the same model config is pushed multiple times, they are regarded as replicas of the same model
     // and they will share the same model instance but using different inference inout data
     std::vector<std::shared_ptr<ModelConfig_t>> model_configs;
@@ -129,7 +129,7 @@ struct InitConfig : public common_nodes::StartStopNode::InitConfig_t {
 };
 
 /** @brief Runtime thresholds and request policy. */
-template <YoloModelConcept TModel>
+template <PoseModelConcept TModel>
 struct RuntimeConfig : public common_nodes::StartStopNode::RuntimeConfig_t {
     using Model_t = TModel;
     using ModelOutputConfig_t = typename Model_t::OutputConfig_t;
@@ -156,4 +156,4 @@ struct RuntimeConfig : public common_nodes::StartStopNode::RuntimeConfig_t {
         JS_MEMBER(enable_visualization),
         JS_MEMBER(enable_performance_probe));
 };
-} // namespace redoxi_works::model_nodes::yolo
+} // namespace redoxi_works::model_nodes::pose

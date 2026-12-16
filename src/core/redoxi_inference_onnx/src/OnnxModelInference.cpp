@@ -79,6 +79,10 @@ int OnnxModelInference::do_inference(InferenceInOutData::Ptr inout_data)
     // do we have io binding?
     auto onnx_inout_data = std::dynamic_pointer_cast<OnnxInferenceInOutData>(inout_data);
 
+    if (!m_session || !onnx_inout_data || onnx_inout_data->get_owner() != this) {
+        throw std::invalid_argument("ONNX requires a request from the open session");
+    }
+
     // make sure the port configuration update is applied
     // re-bind the ports if input or output shape is changed
     std::shared_ptr<Ort::IoBinding> io_binding = nullptr;
@@ -104,29 +108,11 @@ int OnnxModelInference::do_inference(InferenceInOutData::Ptr inout_data)
         // perform inference
         io_binding->SynchronizeInputs();
 
-        //! Print first element of each input port
-        RDX_INFO_DEV(nullptr, __func__, false, "{}", "Printing first element of each input port before inference");
-        for (const auto &[port_name, port_data] : onnx_inout_data->m_input_ports) {
-            float *data_ptr = nullptr;
-            port_data->get_tensor_data(&data_ptr);
-            if (data_ptr) {
-                RDX_INFO_DEV(nullptr, __func__, false, "Input port {}, first element: {}", port_name, data_ptr[0]);
-            }
-        }
         m_session->Run(Ort::RunOptions{nullptr}, *io_binding);
         io_binding->SynchronizeOutputs();
 
         auto output_names = io_binding->GetOutputNames();
         auto output_values = io_binding->GetOutputValues();
-
-        //! Print first element of each output value
-        RDX_INFO_DEV(nullptr, __func__, false, "{}", "Printing first element of each output value after inference");
-        for (size_t i = 0; i < output_values.size(); ++i) {
-            const float *data = output_values[i].GetTensorData<float>();
-            if (data) {
-                RDX_INFO_DEV(nullptr, __func__, false, "Output port {}, first element: {}", output_names[i], data[0]);
-            }
-        }
 
         for (size_t i = 0; i < output_names.size(); ++i) {
             auto port_name = output_names[i];
@@ -145,9 +131,9 @@ int OnnxModelInference::do_inference(InferenceInOutData::Ptr inout_data)
                          "Output port {}'s data is owned by io binding, copying data to port", port_name);
             auto shape = output_values[i].GetTensorTypeAndShapeInfo().GetShape();
             if (port_dtype == "float32") {
-                port_data->set_tensor_data(output_values[i].GetTensorData<float>(), shape);
+                if (port_data->set_tensor_data(output_values[i].GetTensorData<float>(), shape) != 0) return -1;
             } else if (port_dtype == "uint8") {
-                port_data->set_tensor_data(output_values[i].GetTensorData<uint8_t>(), shape);
+                if (port_data->set_tensor_data(output_values[i].GetTensorData<uint8_t>(), shape) != 0) return -1;
             } else {
                 RDX_RAISE_ERROR("[f={}] Unsupported output data type: {}", __func__, port_dtype);
                 return -1;
@@ -160,9 +146,9 @@ int OnnxModelInference::do_inference(InferenceInOutData::Ptr inout_data)
         std::vector<Ort::Value> ort_values;
         std::vector<const char *> input_names;
         for (const auto &[port_name, port_data] : onnx_inout_data->m_input_ports) {
-            float *tdata = nullptr;
-            port_data->get_tensor_data(&tdata);
-            auto shape = port_data->get_shape();
+            if (!port_data->has_tensor_data()) {
+                throw std::invalid_argument("Unbound ONNX input " + port_name);
+            }
             input_names.push_back(port_name.c_str());
 
             // create ort value for the input port
@@ -217,10 +203,10 @@ int OnnxModelInference::do_inference(InferenceInOutData::Ptr inout_data)
 
             if (o_dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
                 const float *raw_output_data = ov.GetTensorData<float>();
-                port_data->set_tensor_data(raw_output_data, o_shape);
+                if (port_data->set_tensor_data(raw_output_data, o_shape) != 0) return -1;
             } else if (o_dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8) {
                 const uint8_t *raw_output_data = ov.GetTensorData<uint8_t>();
-                port_data->set_tensor_data(raw_output_data, o_shape);
+                if (port_data->set_tensor_data(raw_output_data, o_shape) != 0) return -1;
             } else {
                 RDX_RAISE_ERROR("[f={}] Unsupported output data type: {}", __func__, (int)o_dtype);
                 return -1;
@@ -262,6 +248,11 @@ int OnnxModelInference::open(KeyValueStore::Ptr params)
     // create the environment and session
     m_env = std::make_shared<Ort::Env>((OrtLoggingLevel)logging_level, config->log_id.c_str());
     m_session = create_onnx_session(model_path, provider_type, device_index, *m_env);
+
+    if (!m_session) {
+        close();
+        return -1;
+    }
 
     // get all input and output port infos
     m_input_ports = get_input_port_infos(*m_session);

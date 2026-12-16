@@ -4,7 +4,7 @@
 #include <utility>
 #include <vector>
 
-namespace redoxi_works::inference::yolo
+namespace redoxi_works::inference::pose
 {
 /** @brief Edges of the 17-joint COCO skeleton, in ROS publication order. */
 const std::vector<std::pair<int, int>> &coco_pose_connections();
@@ -13,4 +13,4 @@ const std::vector<std::pair<int, int>> &coco_pose_connections();
 detection::types::SingleImageOutput restore_pose_coordinates(
     std::vector<detection::types::DetectedObject> detections,
     const detection::types::ImagePreprocessInfo &preprocess_info);
-} // namespace redoxi_works::inference::yolo
+} // namespace redoxi_works::inference::pose

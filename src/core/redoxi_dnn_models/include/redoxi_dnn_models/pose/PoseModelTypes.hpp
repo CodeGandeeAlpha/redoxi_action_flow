@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace redoxi_works::inference::yolo
+namespace redoxi_works::inference::pose
 {
 
 /** @brief Backend-specific settings forwarded to the RDK runtime. */
@@ -53,14 +53,16 @@ struct RdkModelOptions {
     }
 };
 
-/** @brief Initialization configuration for a YOLO model wrapper. */
-class YoloModelConfig : public defaults::DefaultKeyValueStore
+/** @brief Initialization configuration for a pose model wrapper. */
+class PoseModelConfig : public defaults::DefaultKeyValueStore
 {
   public:
-    using Ptr = std::shared_ptr<YoloModelConfig>;
-    using ConstPtr = std::shared_ptr<const YoloModelConfig>;
+    using Ptr = std::shared_ptr<PoseModelConfig>;
+    using ConstPtr = std::shared_ptr<const PoseModelConfig>;
 
+    /** @brief Scalar settings available through the model key store. */
     struct AcceptableKeys {
+        inline static constexpr auto DecoderPath = "decoder_path";
         inline static constexpr auto ModelPath = common_config_keys::ModelPath;
         inline static constexpr auto DeviceType = common_config_keys::DeviceType;
         inline static constexpr auto DeviceIndex = common_config_keys::DeviceIndex;
@@ -68,8 +70,11 @@ class YoloModelConfig : public defaults::DefaultKeyValueStore
 
   public:
     /** @brief Register the wrapper's scalar keys with their default values. */
-    YoloModelConfig()
+    PoseModelConfig()
     {
+        register_key(KeyInfo{AcceptableKeys::DecoderPath,
+                             "string", "The ONNX companion of a split model"},
+                     &m_decoder_path);
         register_key(KeyInfo{AcceptableKeys::ModelPath,
                              "string", "The path to the model file"},
                      &m_model_path);
@@ -82,16 +87,17 @@ class YoloModelConfig : public defaults::DefaultKeyValueStore
     }
 
     /** @brief Copy options while binding key lookups to this object's own storage. */
-    YoloModelConfig(const YoloModelConfig &other)
-        : YoloModelConfig()
+    PoseModelConfig(const PoseModelConfig &other)
+        : PoseModelConfig()
     {
         *this = other;
     }
 
     /** @brief Replace configuration values without copying the key-store pointers. */
-    YoloModelConfig &operator=(const YoloModelConfig &other)
+    PoseModelConfig &operator=(const PoseModelConfig &other)
     {
         m_model_path = other.m_model_path;
+        m_decoder_path = other.m_decoder_path;
         m_device_type = other.m_device_type;
         m_device_index = other.m_device_index;
         rdk = other.rdk;
@@ -99,17 +105,17 @@ class YoloModelConfig : public defaults::DefaultKeyValueStore
     }
 
     /** @brief Compare the complete wrapper and backend configuration. */
-    bool operator==(const YoloModelConfig &other) const
+    bool operator==(const PoseModelConfig &other) const
     {
-        return std::tie(m_model_path, m_device_type, m_device_index, rdk) ==
-               std::tie(other.m_model_path, other.m_device_type, other.m_device_index, other.rdk);
+        return std::tie(m_model_path, m_decoder_path, m_device_type, m_device_index, rdk) ==
+               std::tie(other.m_model_path, other.m_decoder_path, other.m_device_type, other.m_device_index, other.rdk);
     }
 
     /** @brief Order complete configurations for associative containers. */
-    bool operator<(const YoloModelConfig &other) const
+    bool operator<(const PoseModelConfig &other) const
     {
-        return std::tie(m_model_path, m_device_type, m_device_index, rdk) <
-               std::tie(other.m_model_path, other.m_device_type, other.m_device_index, other.rdk);
+        return std::tie(m_model_path, m_decoder_path, m_device_type, m_device_index, rdk) <
+               std::tie(other.m_model_path, other.m_decoder_path, other.m_device_type, other.m_device_index, other.rdk);
     }
 
     /** @brief Reject unsupported device routes, indices, and option combinations. */
@@ -139,6 +145,12 @@ class YoloModelConfig : public defaults::DefaultKeyValueStore
         }
     }
 
+    /** @brief Path to the primary runtime artifact. */
+    const std::string &model_path() const noexcept { return m_model_path; }
+
+    /** @brief Explicit path to the companion decoder, empty for standalone models. */
+    const std::string &decoder_path() const noexcept { return m_decoder_path; }
+
     /** @brief Configured backend identifier. */
     const std::string &device_type() const noexcept { return m_device_type; }
 
@@ -147,16 +159,19 @@ class YoloModelConfig : public defaults::DefaultKeyValueStore
 
   protected:
     std::string m_model_path;
+    std::string m_decoder_path;
     std::string m_device_type = common_device_types::CPU;
     int64_t m_device_index = 0;
 
   public:
     JS_OBJECT(JS_MEMBER_WITH_NAME(m_model_path, "model_path"),
+              JS_MEMBER_WITH_NAME(m_decoder_path, "decoder_path"),
               JS_MEMBER_WITH_NAME(m_device_type, "device_type"),
               JS_MEMBER_WITH_NAME(m_device_index, "device_index"),
               JS_MEMBER(rdk));
 };
 
+/** @brief Filtering policy for a detector response. */
 class PostprocessorConfig
 {
   public:
@@ -185,7 +200,7 @@ class PostprocessorConfig
               JS_MEMBER(id_name_map));
 };
 
-} // namespace redoxi_works::inference::yolo
+} // namespace redoxi_works::inference::pose
 
 namespace JS
 {
@@ -244,9 +259,9 @@ Error read_model_object(Config &config, ParseContext &context,
 
 /** @brief Strict parser for the nested RDK backend option group. */
 template <>
-struct TypeHandler<redoxi_works::inference::yolo::RdkModelOptions>
-    : TypeHandler<redoxi_works::inference::yolo::RdkModelOptions, detail::ModelConfigSerializerTag> {
-    using Config = redoxi_works::inference::yolo::RdkModelOptions;
+struct TypeHandler<redoxi_works::inference::pose::RdkModelOptions>
+    : TypeHandler<redoxi_works::inference::pose::RdkModelOptions, detail::ModelConfigSerializerTag> {
+    using Config = redoxi_works::inference::pose::RdkModelOptions;
 
     /** @brief Parse and validate known option fields without scalar coercion. */
     static Error to(Config &config, ParseContext &context)
@@ -267,11 +282,11 @@ struct TypeHandler<redoxi_works::inference::yolo::RdkModelOptions>
     }
 };
 
-/** @brief Strict parser for a YOLO model initialization object. */
+/** @brief Strict parser for a pose model initialization object. */
 template <>
-struct TypeHandler<redoxi_works::inference::yolo::YoloModelConfig>
-    : TypeHandler<redoxi_works::inference::yolo::YoloModelConfig, detail::ModelConfigSerializerTag> {
-    using Config = redoxi_works::inference::yolo::YoloModelConfig;
+struct TypeHandler<redoxi_works::inference::pose::PoseModelConfig>
+    : TypeHandler<redoxi_works::inference::pose::PoseModelConfig, detail::ModelConfigSerializerTag> {
+    using Config = redoxi_works::inference::pose::PoseModelConfig;
 
     /** @brief Parse and validate model routing and backend options transactionally. */
     static Error to(Config &config, ParseContext &context)
@@ -279,7 +294,12 @@ struct TypeHandler<redoxi_works::inference::yolo::YoloModelConfig>
         using Keys = Config::AcceptableKeys;
         Config parsed;
         const auto result = detail::read_model_object(parsed, context, "model_configs.", [&](std::string_view name) {
-            if (name == Keys::ModelPath || name == Keys::DeviceType) {
+            if (name == Keys::DecoderPath && context.token.value_type == Type::Null) {
+                // Python serializes an omitted optional companion as JSON null.
+                parsed.set_string(Keys::DecoderPath, "");
+                return Error::NoError;
+            }
+            if (name == Keys::ModelPath || name == Keys::DecoderPath || name == Keys::DeviceType) {
                 std::string value;
                 const auto error = detail::read_model_field(context, value);
                 if (error == Error::NoError) {
@@ -300,7 +320,7 @@ struct TypeHandler<redoxi_works::inference::yolo::YoloModelConfig>
                     parsed.rdk.reset();
                     return Error::NoError;
                 }
-                return TypeHandler<redoxi_works::inference::yolo::RdkModelOptions>::to(parsed.rdk.emplace(), context);
+                return TypeHandler<redoxi_works::inference::pose::RdkModelOptions>::to(parsed.rdk.emplace(), context);
             }
             return Error::IllegalPropertyName;
         });

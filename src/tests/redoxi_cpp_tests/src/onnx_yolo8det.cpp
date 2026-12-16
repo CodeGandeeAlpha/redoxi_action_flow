@@ -78,7 +78,7 @@ int main(int argc, char **argv)
         yolo_model.do_inference(inout_data);
 
         spdlog::info("Getting output detections");
-        redoxi_works::inference::yolo::PostprocessorConfig config;
+        redoxi_works::inference::pose::PostprocessorConfig config;
         config.conf_threshold = 0.25;
         config.iou_threshold = 0.45;
 

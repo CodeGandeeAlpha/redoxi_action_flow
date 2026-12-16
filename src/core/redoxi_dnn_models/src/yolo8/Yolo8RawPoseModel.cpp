@@ -1,6 +1,5 @@
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_dnn_models/yolo8/Yolo8RawPoseModel.hpp>
-#include <redoxi_dnn_models/yolo/YoloModelBaseImpl.hpp>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -187,7 +186,7 @@ det_types::SingleImageOutput::List Yolo8RawPoseModel::get_output_detections(
             }
         }
     }
-    const auto any_data = model_inout_data->get_any_data(Impl::PreprocessInfoKey);
+    const auto any_data = model_inout_data->get_any_data(PreprocessInfoKey);
     if (!any_data) throw std::invalid_argument("Raw pose preprocess information is missing");
     const auto preprocess_info = std::any_cast<ImagePreprocessInfo::List>(*any_data);
     if (preprocess_info.empty()) {

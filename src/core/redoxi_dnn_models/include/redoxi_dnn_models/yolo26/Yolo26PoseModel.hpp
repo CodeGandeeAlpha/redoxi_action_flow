@@ -1,7 +1,7 @@
 #pragma once
 
 #include <redoxi_dnn_models/yolo/YoloModelBase.hpp>
-#include <redoxi_dnn_models/yolo/PoseGeometry.hpp>
+#include <redoxi_dnn_models/pose/PoseGeometry.hpp>
 
 namespace redoxi_works::inference::yolo26
 {

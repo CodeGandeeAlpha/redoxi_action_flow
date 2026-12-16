@@ -25,7 +25,10 @@ int OnnxPortData::set_tensor_data(const float *data, std::vector<int64_t> shape,
         return ret;
     }
 
-    auto num_elements = std::accumulate(m_shape.begin(), m_shape.end(), 1, std::multiplies<int64_t>());
+    if (!has_tensor_data()) return -1;
+    const auto num_elements = std::accumulate(m_shape.begin(), m_shape.end(), size_t{1}, std::multiplies<>());
+    if (!num_elements) return 0;
+    if (!data) return -1;
     if (!std::holds_alternative<MappedTensorData_f32>(m_tensor_data)) {
         //! Not holding float data
         return -1;
@@ -58,7 +61,10 @@ int OnnxPortData::set_tensor_data(const uint8_t *data, std::vector<int64_t> shap
         return ret;
     }
 
-    auto num_elements = std::accumulate(m_shape.begin(), m_shape.end(), 1, std::multiplies<int64_t>());
+    if (!has_tensor_data()) return -1;
+    const auto num_elements = std::accumulate(m_shape.begin(), m_shape.end(), size_t{1}, std::multiplies<>());
+    if (!num_elements) return 0;
+    if (!data) return -1;
     if (!std::holds_alternative<MappedTensorData_u8>(m_tensor_data)) {
         //! Not holding uint8_t data
         return -1;
@@ -81,7 +87,7 @@ int OnnxPortData::get_tensor_data(const float **output_tensor) const
     }
 
     auto &tensor_data_f32 = std::get<MappedTensorData_f32>(m_tensor_data);
-    if (tensor_data_f32.data->empty()) {
+    if (!tensor_data_f32.data || tensor_data_f32.data->empty()) {
         //! No data available
         return -1;
     }
@@ -103,7 +109,7 @@ int OnnxPortData::get_tensor_data(const uint8_t **output_tensor) const
     }
 
     auto &tensor_data_u8 = std::get<MappedTensorData_u8>(m_tensor_data);
-    if (tensor_data_u8.data->empty()) {
+    if (!tensor_data_u8.data || tensor_data_u8.data->empty()) {
         //! No data available
         return -1;
     }
@@ -168,7 +174,14 @@ int OnnxPortData::_set_shape_and_allocate_data(const std::vector<int64_t> &shape
 
     // check if the shape is compatible with the port shape
     const auto &port_shape = m_port_info->get_shape();
-    bool ok = is_shape_compatible(shape, port_shape);
+    // ONNX can return zero rows for a dynamic output. Keep static and input
+    // validation strict, and only relax that one dynamic dimension rule here.
+    const bool ok = m_port_info->is_input()
+        ? is_shape_compatible(shape, port_shape)
+        : std::equal(shape.begin(), shape.end(), port_shape.begin(), port_shape.end(),
+                     [](int64_t actual, int64_t expected) {
+                         return expected == -1 ? actual >= -1 : actual == expected;
+                     });
     if (!ok) {
         std::string shape_str = fmt::format("{}", fmt::join(shape, ", "));
         std::string port_shape_str = fmt::format("{}", fmt::join(port_shape, ", "));

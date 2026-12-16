@@ -78,7 +78,7 @@ class RdkModelOptions(commonTypes.JsonConvertible):
     task_timeout_ms : int
         Positive SDK task-wait timeout in milliseconds, at most 2147483647.
     tensor_format : {'nchw', 'nhwc'}
-        Feature-map interpretation. Raw-pose YOLO requires ``nchw``.
+        Feature-map interpretation. Raw pose models require ``nchw``.
     """
 
     model_name: str = field(default="", validator=av.instance_of(str))
@@ -104,18 +104,21 @@ class ModelConfig(commonTypes.JsonConvertible):
     model_path : str
         Path to an ONNX model, RKNN model, or HBM pack for the selected device.
     device_type : {'cpu', 'cuda', 'mps', 'rknpu', 'rdk'}
-        Device route used by the YOLO model wrapper.
+        Device route for the primary model.
     device_index : int
         Device index. RDK, CPU, and MPS accept zero, CUDA accepts a
         non-negative 32-bit integer, and RKNN accepts -2 through 2.
     rdk : RdkModelOptions or None
         Options for the RDK device. Omitting them selects backend defaults.
+    decoder_path : str or None
+        Companion CPU ONNX graph, required only for split RTMO models.
     """
 
     model_path: str = field(validator=av.instance_of(str))
     device_type: ModelDevice = field(validator=av.in_(("cpu", "cuda", "mps", "rknpu", "rdk")))
     device_index: int = field()
     rdk: RdkModelOptions | None = field(default=None, validator=av.optional(av.instance_of(RdkModelOptions)))
+    decoder_path: str | None = field(default=None, validator=av.optional(av.instance_of(str)))
 
     @device_index.validator
     def _validate_device_index(self, _attribute: Attribute[int], value: int) -> None:
