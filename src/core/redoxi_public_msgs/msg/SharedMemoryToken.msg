@@ -1,7 +1,5 @@
 # This message is used to pass the shared memory token between node
 # A shared memory token contains information about how to access the shared memory to get an object
-string SHM_SERVICE_TYPE_V6D="v6d"
-string SHM_SERVICE_TYPE_BOOST="boost"
 int64 INVALID_OBJECT_ID=0
 int64 INVALID_OBJECT_SIZE=-1
 int64 INVALID_ALIVE_DURATION_MICROSEC=-1
@@ -9,10 +7,10 @@ int64 INVALID_ALIVE_DURATION_MICROSEC=-1
 # used to identify this message
 unique_identifier_msgs/UUID x_uid
 
-# the name of the shared memory service, e.g. "v6d", "boost", etc.
+# the name of the shared memory service, e.g. "posix_shm" or "inproc"
 string service_type
 
-# the key of the shared memory region, for v6d, it's the socket name, for boost, it's the name of the region
+# the key of the shared memory region, e.g. POSIX SHM slab key ("rdx_<node>_<pid>_<gen>") or process-local key ("pid_<pid>")
 string region_key
 
 # the size of the object in the shared memory region, in bytes

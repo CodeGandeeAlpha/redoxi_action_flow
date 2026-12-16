@@ -6,7 +6,6 @@
 #include <std_msgs/msg/header.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 #include <sensor_msgs/msg/image.hpp>
-#include <redoxi_shared_memory/SharedMemoryTypes.hpp>
 #include <redoxi_public_msgs/msg/frame.hpp>
 #include <redoxi_public_msgs/msg/frame_metadata.hpp>
 #include <redoxi_common_cpp/redoxi_options.hpp>
@@ -80,10 +79,10 @@ class FrameMediator
      * @brief Check whether this mediator currently holds accessible pixel data.
      * @details Returns true when backed by a non-empty cv::Mat or by a Frame message with
      *          non-empty raw_image data, a live same-PID "inproc" handle (when
-     *          RDX_ENABLE_INTRA_PROCESS == 1), a live "posix_shm" slot (when
-     *          RDX_ENABLE_INTER_PROCESS == 1), or a valid external shared-memory token.
-     *          Returns false for metadata-only frames, foreign-PID or expired "inproc"
-     *          tokens, expired/missing "posix_shm" tokens, or tokens whose transport is
+     *          RDX_ENABLE_INTRA_PROCESS == 1), or a live "posix_shm" slot (when
+     *          RDX_ENABLE_INTER_PROCESS == 1). Returns false for metadata-only frames,
+     *          foreign-PID or expired "inproc" tokens, expired/missing "posix_shm" tokens,
+     *          unsupported shared-memory service types, or tokens whose transport is
      *          disabled at compile time.
      * @return True if accessible pixel data is present, false otherwise.
      */
@@ -118,10 +117,12 @@ class FrameMediator
     /**
      * @brief Get a zero-copy shared cv::Mat view of the frame.
      * @details Resolves inline raw_image, live same-PID "inproc" tokens (via InProcFrameStore
-     *          when RDX_ENABLE_INTRA_PROCESS == 1), live "posix_shm" tokens (into a lifetime-safe
-     *          PROT_READ cv::Mat backed by PosixShmMatAllocator when RDX_ENABLE_INTER_PROCESS == 1),
-     *          or external SHM tokens. Returns -1 and an empty cv::Mat for foreign-PID, expired,
-     *          missing, or compile-time-disabled tokens.
+     *          when RDX_ENABLE_INTRA_PROCESS == 1), or live "posix_shm" tokens (into a
+     *          lifetime-safe PROT_READ cv::Mat backed by PosixShmMatAllocator when
+     *          RDX_ENABLE_INTER_PROCESS == 1). Returns 0 with an empty cv::Mat for
+     *          metadata-only frames with an empty/cleared shm_token, and returns -1 with an
+     *          empty cv::Mat for foreign-PID, expired, missing, unsupported-service, or
+     *          compile-time-disabled tokens.
      * @param output Output cv::Mat image view.
      * @return 0 on success (including empty output for metadata-only frames), non-zero on error.
      * @note For "posix_shm" tokens, the returned cv::Mat and any shallow copies keep the
@@ -141,12 +142,14 @@ class FrameMediator
      * @brief Convert to frame message with optional encoding conversion and storage policy.
      * @details StorageType::Auto precedence: InProc (active InProcLeaseScope / inproc_lease_collector)
      *          -> PosixShm (active PosixShmLeaseScope / posix_shm_lease_collector)
-     *          -> external SharedMemoryFactory default client -> RosSerialized.
+     *          -> RosSerialized.
+     *          StorageType::SharedMemory selects PosixShm (failing cleanly when
+     *          RDX_ENABLE_INTER_PROCESS == 0 or no POSIX SHM lease scope/collector is active).
      *          Under InProc or PosixShm, preserves live matching-encoding tokens zero-copy and
      *          records acquired/created leases into the active scope or collector.
      *          Under StorageType::RosSerialized, materializes inline raw_image bytes from any
-     *          backing source ("inproc", "posix_shm", external SHM, or raw_image) and clears
-     *          shm_token and encoded_image (safe when frame_msg aliases the input frame).
+     *          backing source ("inproc", "posix_shm", or raw_image) and clears shm_token and
+     *          encoded_image (safe when frame_msg aliases the input frame).
      *          For metadata-only frames (!has_image_data()), preserves metadata (and x_* /
      *          any_data when constructed from a Frame message) and clears pixel buffers and
      *          shm_token without zeroing width, height, or encoding.

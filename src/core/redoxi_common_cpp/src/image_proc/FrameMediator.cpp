@@ -7,10 +7,7 @@
 #include <redoxi_common_cpp/posix_shm/PosixShmLeaseScope.hpp>
 #include <redoxi_common_cpp/posix_shm/posix_shm_token_utils.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
-#include <redoxi_common_cpp/image_proc/utils.hpp>
-#include <redoxi_common_cpp/ros_utils/shm_utils.hpp>
 #include <redoxi_shared_memory/PosixShmManager.hpp>
-#include <redoxi_shared_memory/SharedMemoryFactory.hpp>
 #include <limits>
 #include <memory>
 #include <unordered_set>
@@ -291,7 +288,7 @@ bool FrameMediator::has_image_data() const noexcept
             return false;
 #endif
         }
-        return shm_utils::ShmTokenTraits::is_valid(shm_token);
+        return false;
     }
     return !m_frame.empty();
 }
@@ -462,55 +459,16 @@ int FrameMediator::to_cv_image_shared(cv::Mat &output) const
         return return_error();
 #endif
     } else {
-        // try shm
-
-        // do we have a valid shm token?
-        if (!shm_utils::ShmTokenTraits::is_valid(shm_token)) {
-            // no, return empty cv::Mat
+        // Empty / cleared metadata-only token: return 0 with an empty cv::Mat.
+        if (shm_token.service_type.empty()) {
             return return_ok_but_empty();
         }
 
-        // get the default shm client for reading the frame
-        auto shm_client = shared_memory::SharedMemoryFactory::get_instance().get_default_client().lock();
-        if (!shm_client) {
-            // no shm client, return empty cv::Mat
-            RDX_WARN_DEV(nullptr, __func__, "no shm client available for service type={}",
-                         shm_token.service_type);
-            return return_ok_but_empty();
-        }
-
-        // check if the client is compatible with the token, return empty cv::Mat if not
-        if (!shm_utils::ShmTokenTraits::is_client_and_token_compatible(shm_client.get(), shm_token)) {
-            RDX_WARN_DEV(nullptr, __func__, "shm client is not compatible with the token, client.service_type={}, token.service_type={}",
-                         shm_client->get_shm_config().service_type, shm_token.service_type);
-            return return_error();
-        }
-
-        // now read it from client
-        shared_memory::ObjectIdentifier obj_id;
-        if (shm_token.object_id != shm_token.INVALID_OBJECT_ID) {
-            obj_id.id = shm_token.object_id;
-        } else if (!shm_token.object_key.empty()) {
-            obj_id.key = shm_token.object_key;
-        } else {
-            RDX_WARN_DEV(nullptr, __func__, "invalid object identifier {}", obj_id.to_string());
-            return return_error();
-        }
-
-        // read from shm
-        cv::Mat output_cvmat;
-        auto data_block = shm_client->get_data(obj_id);
-        if (!data_block) {
-            RDX_WARN_DEV(nullptr, __func__, "failed to read data block from shm, obj_id={}", obj_id.to_string());
-            return return_error();
-        }
-        auto got_cvmat_from_shm = data_block->get_as_cvmat(&output_cvmat);
-        if (got_cvmat_from_shm != 0) {
-            RDX_WARN_DEV(nullptr, __func__, "failed to get cv::Mat from data block, obj_id={}", obj_id.to_string());
-            return return_error();
-        }
-        output = output_cvmat;
-        return 0;
+        // Reject unsupported legacy or unknown shared-memory service types cleanly.
+        RDX_WARN_DEV(nullptr, __func__,
+                     "unsupported shared-memory token service_type='{}', region_key='{}', object_id={}",
+                     shm_token.service_type, shm_token.region_key, shm_token.object_id);
+        return return_error();
     }
 }
 
@@ -621,15 +579,15 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
 
     enum class ResolvedStorage {
         RosSerialized,
-        SharedMemory,
         PosixShm,
         InProc,
     };
 
     ResolvedStorage resolved_storage = ResolvedStorage::RosSerialized;
-    std::shared_ptr<shared_memory::SharedMemoryClient> shm_client;
+#if RDX_ENABLE_INTRA_PROCESS || RDX_ENABLE_INTER_PROCESS
     std::string source_encoding = get_encoding();
     std::string target_encoding = encoding.value_or(source_encoding);
+#endif
 
     switch (_storage_options.storage_type) {
         case MsgStorageOptions_t::StorageType::Auto:
@@ -647,25 +605,20 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
                 break;
             }
 #endif
-            // do we have an external shm client?
-            shm_client = shared_memory::SharedMemoryFactory::get_instance().get_default_client().lock();
-            resolved_storage = (shm_client != nullptr) ? ResolvedStorage::SharedMemory
-                                                       : ResolvedStorage::RosSerialized;
+            resolved_storage = ResolvedStorage::RosSerialized;
             break;
         case MsgStorageOptions_t::StorageType::RosSerialized:
             resolved_storage = ResolvedStorage::RosSerialized;
             break;
         case MsgStorageOptions_t::StorageType::SharedMemory:
 #if RDX_ENABLE_INTER_PROCESS
-            if (posix_shm::PosixShmLeaseScope::is_active() ||
-                _storage_options.posix_shm_lease_collector != nullptr) {
-                resolved_storage = ResolvedStorage::PosixShm;
-                break;
-            }
-#endif
-            shm_client = shared_memory::SharedMemoryFactory::get_instance().get_default_client().lock();
-            resolved_storage = ResolvedStorage::SharedMemory;
+            resolved_storage = ResolvedStorage::PosixShm;
             break;
+#else
+            RDX_WARN_DEV(nullptr, __func__, "{}",
+                         "StorageType::SharedMemory requested when RDX_ENABLE_INTER_PROCESS=0");
+            return -1;
+#endif
         case MsgStorageOptions_t::StorageType::InProc:
 #if RDX_ENABLE_INTRA_PROCESS
             resolved_storage = ResolvedStorage::InProc;
@@ -906,113 +859,9 @@ int FrameMediator::to_frame_msg(redoxi_public_msgs::msg::Frame &frame_msg,
         frame_msg.metadata = m_frame_metadata;
         make_metadata_compatible(&frame_msg.metadata, frame_msg.raw_image);
         return 0;
-    } else {
-        // you want to use external shm
-        RDX_INFO_DEV(nullptr, __func__, "{}", "using shared memory");
-        if (m_frame_msg != nullptr && shm_client != nullptr) {
-            // we have a frame message, is it already in a compatible external shared memory and encoding is the same?
-            const auto &shm_token = m_frame_msg->shm_token;
-            if (shm_utils::ShmTokenTraits::is_client_and_token_compatible(shm_client.get(), shm_token) &&
-                source_encoding == target_encoding) {
-                // yes, just copy it
-                RDX_INFO_DEV(nullptr, __func__, "{}", "frame message is already in shared memory, encoding is the same, just copy token");
-                if (&frame_msg != m_frame_msg) {
-                    frame_msg = *m_frame_msg;
-                }
-                return 0;
-            }
-        }
-
-        // get cv mat of this frame
-        RDX_INFO_DEV(nullptr, __func__, "{}", "need to convert image to cv::Mat");
-        cv::Mat output_image;
-        bool got_cvmat = false;
-        if (source_encoding == target_encoding) {
-            // same encoding, better not to copy
-            RDX_INFO_DEV(nullptr, __func__, "{}", "same encoding, better not to copy");
-            got_cvmat = to_cv_image_shared(output_image) == 0;
-        } else {
-            // different encoding, have to copy
-            RDX_INFO_DEV(nullptr, __func__, "{}", "different encoding, have to copy");
-            got_cvmat = to_cv_image_copy(output_image, encoding) == 0;
-        }
-
-        if (!got_cvmat) {
-            // cannot get anything, return error
-            RDX_INFO_DEV(nullptr, __func__, "{}", "cannot get anything, return error");
-            return -1;
-        } else if (output_image.empty()) {
-            // empty image, no need to write to shm; preserve metadata and clear pixel payload
-            RDX_INFO_DEV(nullptr, __func__, "{}", "empty image, no need to write to shm");
-            if (m_frame_msg != nullptr) {
-                copy_frame_without_payload(*m_frame_msg, frame_msg);
-            } else {
-                frame_msg.metadata = m_frame_metadata;
-                detach_frame_payload(frame_msg);
-            }
-            return 0;
-        } else {
-            // got something to write, check if we have a client
-            if (!shm_client) {
-                // you want to use shm but no client available, this is error
-                RDX_RAISE_ERROR("[f={}] no shm client available, but requested to use shm", __func__);
-            }
-
-            // now we have a client, put the frame into it
-            redoxi_public_msgs::msg::SharedMemoryToken shm_token;
-            shared_memory::ObjectIdentifier obj_id;
-            auto data_block = shm_client->create_datablock();
-            data_block->from_cvmat(output_image);
-            RDX_INFO_DEV(nullptr, __func__, "putting data block into shm, image width={}, height={}, channels={}, encoding={}",
-                         output_image.cols, output_image.rows, output_image.channels(), target_encoding);
-            auto ret = shm_client->put_data(&obj_id, data_block.get(), nullptr, _storage_options.shm_put_options);
-            if (ret != 0) {
-                RDX_WARN_DEV(nullptr, __func__, "failed to put data block into shm, obj_id={}", obj_id.to_string());
-                return ret;
-            } else {
-                RDX_INFO_DEV(nullptr, __func__, "put data block into shm, obj_id={}", obj_id.to_string());
-            }
-
-            // success, update the frame message
-            // TODO: this part should be encapsulated in a function
-            shm_token.object_id = obj_id.id.value();
-            shm_token.object_key = obj_id.key.value_or("");
-            {
-                size_t size;
-                data_block->get_as_bytes_ref(nullptr, &size);
-                shm_token.object_size = size;
-            }
-            shm_token.region_key = shm_client->get_shm_config().region_key;
-            shm_token.service_type = shm_client->get_shm_config().service_type;
-            if (_storage_options.shm_put_options.has_value() && _storage_options.shm_put_options->alive_duration.has_value()) {
-                shm_token.alive_duration_microsec = _storage_options.shm_put_options->alive_duration.value().count();
-            }
-
-            {
-                auto current_time = std::chrono::system_clock::now();
-
-                // seconds
-                shm_token.time_created.sec = std::chrono::duration_cast<std::chrono::seconds>(current_time.time_since_epoch()).count();
-                // nanoseconds
-                shm_token.time_created.nanosec = std::chrono::duration_cast<std::chrono::nanoseconds>(current_time.time_since_epoch()).count() % 1000000000;
-            }
-
-            // tensor metadata
-            shm_token.tensor_metadata.shape = {(int64_t)output_image.rows, (int64_t)output_image.cols, (int64_t)output_image.channels()};
-            shm_token.tensor_metadata.dtype = image_utils::cv_type_to_string(output_image.type());
-
-            copy_envelope_if_needed();
-            frame_msg.raw_image = sensor_msgs::msg::Image{};
-            frame_msg.encoded_image = sensor_msgs::msg::CompressedImage{};
-            frame_msg.shm_token = std::move(shm_token);
-            frame_msg.metadata = m_frame_metadata;
-            make_metadata_compatible(&frame_msg.metadata, output_image);
-            frame_msg.metadata.encoding = target_encoding;
-            RDX_INFO_DEV(nullptr, __func__, "shm frame message is created, object id={}, width={}, height={}, encoding={}",
-                         frame_msg.shm_token.object_id, frame_msg.metadata.width, frame_msg.metadata.height, frame_msg.metadata.encoding);
-            return 0;
-        }
     }
+
+    return -1;
 }
 
 // Getter implementations

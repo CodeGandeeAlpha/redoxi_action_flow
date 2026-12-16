@@ -1,8 +1,6 @@
 #include <redoxi_samples_nodes/_pch.hpp>
 
 #include <redoxi_samples_nodes/sinks/FrameRelayNode.hpp>
-#include <redoxi_shared_memory/SharedMemoryClient.hpp>
-#include <redoxi_shared_memory/SharedMemoryFactory.hpp>
 #include <redoxi_common_cpp/image_proc/FrameMediator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <cv_bridge/cv_bridge.hpp>

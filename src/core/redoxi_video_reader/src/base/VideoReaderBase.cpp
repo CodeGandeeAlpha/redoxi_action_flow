@@ -1,8 +1,6 @@
 #include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 #include <redoxi_basic_cpp/perf/perf_profiler.hpp>
 #include <redoxi_common_nodes/visibility_control.h>
-#include <redoxi_shared_memory/SharedMemoryClient.hpp>
-#include <redoxi_shared_memory/SharedMemoryFactory.hpp>
 #include <redoxi_common_cpp/image_proc/FrameMediator.hpp>
 #if RDX_ENABLE_INTRA_PROCESS
 #include <redoxi_common_cpp/inproc/InProcFramePool.hpp>

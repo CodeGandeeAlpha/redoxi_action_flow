@@ -1,11 +1,9 @@
 #pragma once
 
 #include <memory>
-#include <optional>
 #include <vector>
 #include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
 #include <redoxi_common_cpp/visibility_control.h>
-#include <redoxi_shared_memory/SharedMemoryTypes.hpp>
 
 #if RDX_ENABLE_INTRA_PROCESS
 namespace redoxi_works::inproc
@@ -28,14 +26,6 @@ namespace redoxi_works::options
  * @brief Storage options controlling how large frame payloads are encoded into ROS messages.
  */
 struct REDOXI_COMMON_CPP_PUBLIC MessageStorageOptions {
-    using TimeUnit_t = DefaultTimeUnit_t;
-    using ShmPutOptions_t = shared_memory::ShmPutOptions;
-
-    /**
-     * @brief Default shared-memory alive duration applied by the default constructor.
-     */
-    static TimeUnit_t DefaultTimeout;
-
     /**
      * @brief Construct default message storage options (StorageType::Auto).
      */
@@ -45,14 +35,13 @@ struct REDOXI_COMMON_CPP_PUBLIC MessageStorageOptions {
      * @brief Policy selecting how frame pixel buffers are stored in a Frame message.
      */
     enum class StorageType {
-        Auto,          //!< Automatically select InProc (when an InProcLeaseScope or lease collector is active), SharedMemory, or RosSerialized.
+        Auto,          //!< Automatically select InProc (when an InProcLeaseScope or lease collector is active), PosixShm (when a PosixShmLeaseScope or lease collector is active), or RosSerialized.
         RosSerialized, //!< Serialize pixels inline into sensor_msgs::msg::Image raw_image and clear shm_token.
-        SharedMemory,  //!< Store pixels in the configured external shared-memory service.
+        SharedMemory,  //!< Store pixels in daemonless POSIX shared memory ("posix_shm").
         InProc,        //!< Store pixels in the process-local InProcFrameStore and emit an "inproc" shm_token.
     };
 
     StorageType storage_type = StorageType::Auto;
-    std::optional<ShmPutOptions_t> shm_put_options; //!< External SHM put options (used when storage_type is SharedMemory or Auto with SHM).
 
 #if RDX_ENABLE_INTRA_PROCESS
     /**

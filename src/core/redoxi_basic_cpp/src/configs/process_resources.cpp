@@ -37,9 +37,7 @@ std::string environment_value(const char *name)
 PosixShmMode mode_from_environment()
 {
     const auto enable = environment_value("RDX_SHM_ENABLE");
-    const auto service = environment_value("RDX_SHM_SERVICE_TYPE");
-    if (enable == "0" || enable == "false" || enable == "no" || enable == "off" ||
-        (!service.empty() && service != "auto" && service != "posix_shm")) {
+    if (enable == "0" || enable == "false" || enable == "no" || enable == "off") {
         return PosixShmMode::Disabled;
     }
     return PosixShmMode::Auto;

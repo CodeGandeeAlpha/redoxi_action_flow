@@ -5,7 +5,6 @@
 - install the latest ros2
 - checkout all code and submodules
 - install onnx, using `scripts/onnx-download.bash`
-- install v6d, using scripts in `scripts/v6d`
 - download yolo8 models, using `scripts/yolo8-onnx-download.bash`
 - build with `xbuild_working_nodes.sh`
 - run the examples in `redoxi_example_cpp`

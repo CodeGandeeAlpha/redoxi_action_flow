@@ -27,12 +27,6 @@ constexpr const std::string_view DefaultMonoImageEncoding = "mono8";
 namespace RosParams
 {
 
-namespace Keys
-{
-const std::string v6d_socket_name = "v6d_socket_name";
-
-} // namespace Keys
-
 namespace ParamAsJsonString
 {
 

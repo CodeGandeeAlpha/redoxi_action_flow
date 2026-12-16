@@ -76,10 +76,9 @@ def process_resource_environment(
     mode: PosixShmMode | None = None
     if "posix_shm_mode" not in skip:
         enable = environment.get("RDX_SHM_ENABLE", "").strip(_ENV_WHITESPACE).lower()
-        service = environment.get("RDX_SHM_SERVICE_TYPE", "").strip(_ENV_WHITESPACE).lower()
-        if enable in {"0", "false", "no", "off"} or service not in {"", "auto", "posix_shm"}:
+        if enable in {"0", "false", "no", "off"}:
             mode = "disabled"
-        elif enable or service:
+        elif enable:
             mode = "auto"
 
     slot_count = None

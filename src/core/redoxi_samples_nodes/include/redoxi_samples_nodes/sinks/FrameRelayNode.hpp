@@ -5,7 +5,6 @@
 #include <redoxi_common_nodes/base_nodes/StartStopNode.hpp>
 #include <redoxi_common_nodes/image_ports/AsyncImageInputPort.hpp>
 #include <redoxi_common_cpp/ros_utils/StampedImagePub.hpp>
-#include <redoxi_shared_memory/SharedMemoryClient.hpp>
 
 namespace redoxi_works::samples
 {

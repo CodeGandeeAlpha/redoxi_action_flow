@@ -14,7 +14,6 @@
 #include <vector>
 #include <opencv2/core.hpp>
 #include <redoxi_basic_cpp/configs/rdx_transport_config.hpp>
-#include <redoxi_shared_memory/SharedMemoryTypes.hpp>
 #include <redoxi_shared_memory/redoxi_shm_c.h>
 #include <redoxi_shared_memory/visibility_control.h>
 
@@ -24,7 +23,7 @@ namespace redoxi_works::shared_memory
 /**
  * @brief SharedMemoryToken::service_type value identifying daemonless POSIX shared memory.
  */
-inline constexpr std::string_view PosixShmServiceType = config_values::service_types::PosixShm;
+inline constexpr std::string_view PosixShmServiceType = "posix_shm";
 
 /**
  * @brief Lightweight C++ description of a published POSIX shared-memory slot token and image metadata.

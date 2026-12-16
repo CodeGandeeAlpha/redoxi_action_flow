@@ -1,7 +1,6 @@
 #include <redoxi_common_nodes/_pch.hpp>
 
 #include <redoxi_common_nodes/driver_nodes/DetectionDriver.hpp>
-#include <redoxi_common_cpp/ros_utils/shm_utils.hpp>
 
 namespace redoxi_works::common_nodes::drivers
 {
@@ -38,14 +37,6 @@ int DetectionDriver::_on_process_input_request(InputRequestHandler_t::OutputRequ
 
     const auto &primary_frame = source_data->get_goal()->frame_bundle.primary_frame;
     image_utils::FrameMediator fm(&primary_frame);
-
-    // do we have shared memory?
-    {
-        RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Checking frame shm token readability", msg_uuid_str);
-        auto is_readable = shm_utils::ShmTokenTraits::is_readable_by_default_client(primary_frame.shm_token);
-        RDX_INFO_DEV(this, __func__, false, "[msg_uuid={}] Frame shm token readability: {}",
-                     msg_uuid_str, is_readable ? "true" : "false");
-    }
 
     const auto frame_number = fm.get_frame_number();
     const auto source_frame_index = fm.get_source_frame_index();

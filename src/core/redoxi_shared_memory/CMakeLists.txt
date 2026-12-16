@@ -8,11 +8,8 @@ endif()
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(ament_cmake_ros REQUIRED)
-find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(OpenCV REQUIRED)
-find_package(rcutils REQUIRED)
-find_package(json_struct REQUIRED)
 find_package(redoxi_basic_cpp REQUIRED)
 
 # uncomment the following section in order to fill in
@@ -30,11 +27,7 @@ target_compile_definitions(redoxi_shm_c PRIVATE "REDOXI_SHM_C_BUILDING_LIBRARY")
 target_link_libraries(redoxi_shm_c PRIVATE rt pthread)
 
 add_library(redoxi_shared_memory
-  src/redoxi_shared_memory.cpp
-  src/SharedMemoryFactory.cpp
-  src/ExpirationCache.cpp
-  src/PosixShmManager.cpp
-  src/PosixShmClient.cpp)
+  src/PosixShmManager.cpp)
 add_library(redoxi_shared_memory::redoxi_shared_memory ALIAS redoxi_shared_memory)
 target_compile_features(redoxi_shared_memory PUBLIC c_std_99 cxx_std_17)  # Require C99 and C++17
 target_include_directories(redoxi_shared_memory PUBLIC
@@ -42,13 +35,13 @@ target_include_directories(redoxi_shared_memory PUBLIC
   $<INSTALL_INTERFACE:include>)
 
 target_include_directories(redoxi_shared_memory PUBLIC ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(redoxi_shared_memory PUBLIC redoxi_shm_c ${OpenCV_LIBS} json_struct::json_struct)
+target_link_libraries(redoxi_shared_memory PUBLIC redoxi_shm_c ${OpenCV_LIBS})
 
 # Causes the visibility macros to use dllexport rather than dllimport,
 # which is appropriate when building the dll but not consuming it.
 target_compile_definitions(redoxi_shared_memory PRIVATE "REDOXI_SHARED_MEMORY_BUILDING_LIBRARY")
 
-ament_target_dependencies(redoxi_shared_memory PUBLIC pluginlib rclcpp rcutils redoxi_basic_cpp)
+ament_target_dependencies(redoxi_shared_memory PUBLIC rclcpp redoxi_basic_cpp)
 
 install(
   DIRECTORY include/
@@ -87,9 +80,7 @@ ament_export_targets(
 
 ament_export_dependencies(
   rclcpp
-  pluginlib
   OpenCV
-  json_struct
   redoxi_basic_cpp
 )
 
