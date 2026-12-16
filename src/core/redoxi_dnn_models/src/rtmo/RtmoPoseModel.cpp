@@ -171,8 +171,9 @@ void RtmoPoseModel::validate_output_config(const OutputConfig_t &config)
 
 void RtmoPoseModel::validate_model_config(const InitConfig_t &config) const
 {
-    if (config.device_type() != common_device_types::CPU)
-        throw std::invalid_argument("RTMO decoded model requires device_type=cpu");
+    if (config.device_type() != common_device_types::CPU ||
+        (!config.rtmo_mode().empty() && config.rtmo_mode() != "full_cpu"))
+        throw std::invalid_argument("Decoded RTMO requires rtmo_mode=full_cpu and device_type=cpu");
 }
 
 int RtmoPoseModel::input_side(const ModelPortInfo::ConstPtr &input, bool dynamic_batch)

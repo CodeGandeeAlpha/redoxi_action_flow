@@ -34,6 +34,7 @@ from redoxi_common_py.configs.base_node import (
     ModelDevice,
     RdkModelOptions,
     RdkTensorFormat,
+    RtmoMode,
 )
 from redoxi_common_py.configs.video_reader_base import (
     BackendVideoReaderInitConfig,
@@ -212,6 +213,7 @@ _REEXPORTS = (
     ModelDevice,
     RdkModelOptions,
     RdkTensorFormat,
+    RtmoMode,
     BackendVideoReaderInitConfig,
     BackendVideoReaderRuntimeConfig,
     DecoderOptions,

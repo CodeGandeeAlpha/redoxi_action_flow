@@ -35,6 +35,7 @@ from redoxi_common_py.configs.base_node import (
     ModelDevice,
     RdkModelOptions,
     RdkTensorFormat,
+    RtmoMode,
 )
 
 __all__ = (
@@ -454,6 +455,7 @@ _REEXPORTS = (
     OutputPortConfig,
     RdkModelOptions,
     RdkTensorFormat,
+    RtmoMode,
     RedoxiTimeUnit,
     RetryPolicy,
 )

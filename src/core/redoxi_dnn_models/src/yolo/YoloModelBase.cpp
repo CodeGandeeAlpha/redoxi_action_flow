@@ -15,6 +15,15 @@ YoloModelBase::YoloModelBase()
 {
 }
 
+int YoloModelBase::open(KeyValueStore::Ptr params)
+{
+    const auto config = std::dynamic_pointer_cast<InitConfig_t>(params);
+    if (config && !config->rtmo_mode().empty()) {
+        throw std::invalid_argument("rtmo_mode cannot be used with YOLO");
+    }
+    return pose::PoseModelBase::open(std::move(params));
+}
+
 int YoloModelBase::close()
 {
     const int status = pose::PoseModelBase::close();

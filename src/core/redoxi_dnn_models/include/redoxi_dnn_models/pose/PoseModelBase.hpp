@@ -67,9 +67,6 @@ class PoseModelBase : public RedoxiModelInference
     virtual std::tuple<std::array<int64_t, 4>, inference::TensorFormat> get_model_input_shape() const;
 
   protected:
-    /** @brief Whether this implementation receives a separate decoder artifact. */
-    virtual bool uses_external_decoder() const noexcept { return false; }
-
     /** @brief Validate wrapper-specific configuration before creating a backend. */
     virtual void validate_model_config(const InitConfig_t &config) const;
 
@@ -83,7 +80,7 @@ class PoseModelBase : public RedoxiModelInference
                                        const ModelPortInfo::ConstPtrMap &output_ports) const;
 
     /** @brief Open one runtime with explicitly selected device, path and options. */
-    std::shared_ptr<RedoxiModelInference> open_backend(const InitConfig_t &config);
+    std::shared_ptr<RedoxiModelInference> open_backend(const InitConfig_t &config, int cpu_threads = 0);
 
     inline static constexpr auto PreprocessInfoKey = "preprocess_info";
 

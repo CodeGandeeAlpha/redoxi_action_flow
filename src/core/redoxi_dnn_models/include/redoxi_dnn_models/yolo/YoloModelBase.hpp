@@ -13,6 +13,8 @@ class YoloModelBase : public pose::PoseModelBase
 
     /** @brief Prepare reusable image processing state. */
     YoloModelBase();
+    /** @brief Reject RTMO settings before loading any YOLO backend. */
+    int open(KeyValueStore::Ptr params) override;
     /** @brief Release the backend and invalidate cached padding geometry. */
     int close() override;
     /** @brief Resize and pad equally sized rgb8, bgr8 or mono8 images. */

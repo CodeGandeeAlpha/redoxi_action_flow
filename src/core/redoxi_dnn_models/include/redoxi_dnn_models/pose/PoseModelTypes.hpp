@@ -62,7 +62,7 @@ class PoseModelConfig : public defaults::DefaultKeyValueStore
 
     /** @brief Scalar settings available through the model key store. */
     struct AcceptableKeys {
-        inline static constexpr auto DecoderPath = "decoder_path";
+        inline static constexpr auto RtmoMode = "rtmo_mode";
         inline static constexpr auto ModelPath = common_config_keys::ModelPath;
         inline static constexpr auto DeviceType = common_config_keys::DeviceType;
         inline static constexpr auto DeviceIndex = common_config_keys::DeviceIndex;
@@ -72,9 +72,9 @@ class PoseModelConfig : public defaults::DefaultKeyValueStore
     /** @brief Register the wrapper's scalar keys with their default values. */
     PoseModelConfig()
     {
-        register_key(KeyInfo{AcceptableKeys::DecoderPath,
-                             "string", "The ONNX companion of a split model"},
-                     &m_decoder_path);
+        register_key(KeyInfo{AcceptableKeys::RtmoMode,
+                             "string", "RTMO execution mode"},
+                     &m_rtmo_mode);
         register_key(KeyInfo{AcceptableKeys::ModelPath,
                              "string", "The path to the model file"},
                      &m_model_path);
@@ -97,7 +97,7 @@ class PoseModelConfig : public defaults::DefaultKeyValueStore
     PoseModelConfig &operator=(const PoseModelConfig &other)
     {
         m_model_path = other.m_model_path;
-        m_decoder_path = other.m_decoder_path;
+        m_rtmo_mode = other.m_rtmo_mode;
         m_device_type = other.m_device_type;
         m_device_index = other.m_device_index;
         rdk = other.rdk;
@@ -107,15 +107,15 @@ class PoseModelConfig : public defaults::DefaultKeyValueStore
     /** @brief Compare the complete wrapper and backend configuration. */
     bool operator==(const PoseModelConfig &other) const
     {
-        return std::tie(m_model_path, m_decoder_path, m_device_type, m_device_index, rdk) ==
-               std::tie(other.m_model_path, other.m_decoder_path, other.m_device_type, other.m_device_index, other.rdk);
+        return std::tie(m_model_path, m_rtmo_mode, m_device_type, m_device_index, rdk) ==
+               std::tie(other.m_model_path, other.m_rtmo_mode, other.m_device_type, other.m_device_index, other.rdk);
     }
 
     /** @brief Order complete configurations for associative containers. */
     bool operator<(const PoseModelConfig &other) const
     {
-        return std::tie(m_model_path, m_decoder_path, m_device_type, m_device_index, rdk) <
-               std::tie(other.m_model_path, other.m_decoder_path, other.m_device_type, other.m_device_index, other.rdk);
+        return std::tie(m_model_path, m_rtmo_mode, m_device_type, m_device_index, rdk) <
+               std::tie(other.m_model_path, other.m_rtmo_mode, other.m_device_type, other.m_device_index, other.rdk);
     }
 
     /** @brief Reject unsupported device routes, indices, and option combinations. */
@@ -125,6 +125,15 @@ class PoseModelConfig : public defaults::DefaultKeyValueStore
         if (m_device_type != RDK && m_device_type != CPU && m_device_type != CUDA &&
             m_device_type != RKNPU && m_device_type != MPS) {
             throw std::invalid_argument("Unsupported device_type: " + m_device_type);
+        }
+        if (!m_rtmo_mode.empty()) {
+            if (m_rtmo_mode == "full_cpu") {
+                if (m_device_type != CPU) throw std::invalid_argument("rtmo_mode=full_cpu requires device_type=cpu");
+            } else if (m_rtmo_mode == "bpu_mixed" || m_rtmo_mode == "bpu_lookup") {
+                if (m_device_type != RDK) throw std::invalid_argument("BPU rtmo_mode requires device_type=rdk");
+            } else {
+                throw std::invalid_argument("rtmo_mode must be full_cpu, bpu_mixed or bpu_lookup");
+            }
         }
         if (rdk && m_device_type != RDK) {
             throw std::invalid_argument("rdk options require device_type='rdk'");
@@ -148,8 +157,8 @@ class PoseModelConfig : public defaults::DefaultKeyValueStore
     /** @brief Path to the primary runtime artifact. */
     const std::string &model_path() const noexcept { return m_model_path; }
 
-    /** @brief Explicit path to the companion decoder, empty for standalone models. */
-    const std::string &decoder_path() const noexcept { return m_decoder_path; }
+    /** @brief RTMO execution mode, empty for other model families. */
+    const std::string &rtmo_mode() const noexcept { return m_rtmo_mode; }
 
     /** @brief Configured backend identifier. */
     const std::string &device_type() const noexcept { return m_device_type; }
@@ -159,13 +168,13 @@ class PoseModelConfig : public defaults::DefaultKeyValueStore
 
   protected:
     std::string m_model_path;
-    std::string m_decoder_path;
+    std::string m_rtmo_mode;
     std::string m_device_type = common_device_types::CPU;
     int64_t m_device_index = 0;
 
   public:
     JS_OBJECT(JS_MEMBER_WITH_NAME(m_model_path, "model_path"),
-              JS_MEMBER_WITH_NAME(m_decoder_path, "decoder_path"),
+              JS_MEMBER_WITH_NAME(m_rtmo_mode, "rtmo_mode"),
               JS_MEMBER_WITH_NAME(m_device_type, "device_type"),
               JS_MEMBER_WITH_NAME(m_device_index, "device_index"),
               JS_MEMBER(rdk));
@@ -294,12 +303,12 @@ struct TypeHandler<redoxi_works::inference::pose::PoseModelConfig>
         using Keys = Config::AcceptableKeys;
         Config parsed;
         const auto result = detail::read_model_object(parsed, context, "model_configs.", [&](std::string_view name) {
-            if (name == Keys::DecoderPath && context.token.value_type == Type::Null) {
-                // Python serializes an omitted optional companion as JSON null.
-                parsed.set_string(Keys::DecoderPath, "");
+            if (name == Keys::RtmoMode && context.token.value_type == Type::Null) {
+                // Python serializes an omitted optional mode as JSON null.
+                parsed.set_string(Keys::RtmoMode, "");
                 return Error::NoError;
             }
-            if (name == Keys::ModelPath || name == Keys::DecoderPath || name == Keys::DeviceType) {
+            if (name == Keys::ModelPath || name == Keys::RtmoMode || name == Keys::DeviceType) {
                 std::string value;
                 const auto error = detail::read_model_field(context, value);
                 if (error == Error::NoError) {

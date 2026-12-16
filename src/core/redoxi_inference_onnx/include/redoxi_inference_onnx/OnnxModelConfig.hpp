@@ -39,6 +39,9 @@ struct OnnxModelConfig : public redoxi_works::inference::defaults::DefaultKeyVal
         inline static constexpr auto DeviceType = cmkeys::DeviceType;
         inline static constexpr auto DeviceIndex = cmkeys::DeviceIndex;
 
+        //! CPU threads for each operator. Zero keeps the ONNX Runtime default.
+        inline static constexpr auto IntraOpThreads = "intra_op_threads";
+
         //! Execution provider, must be compatible with the device type
         //! If not specified, the default execution provider for that device type will be used
         // inline static constexpr auto ExecutionProvider = "execution_provider";
@@ -66,6 +69,7 @@ struct OnnxModelConfig : public redoxi_works::inference::defaults::DefaultKeyVal
         register_key({Keys::DeviceType, "string", "The device type for the ONNX model"}, &device_type);
         RDX_INFO_DEV(nullptr, __func__, "Registering key {}", Keys::DeviceIndex);
         register_key({Keys::DeviceIndex, "int64", "The device index for the ONNX model"}, &device_index);
+        register_key({Keys::IntraOpThreads, "int64", "ONNX intra-op threads"}, &intra_op_threads);
         // register_key({Keys::ExecutionProvider, "string", "The execution provider for the ONNX model"}, &execution_provider);
         RDX_INFO_DEV(nullptr, __func__, "Registering key {}", Keys::LoggingLevel);
         register_key({Keys::LoggingLevel, "int64", "The logging level for the ONNX model"}, &logging_level);
@@ -92,6 +96,7 @@ struct OnnxModelConfig : public redoxi_works::inference::defaults::DefaultKeyVal
     std::string model_path;
     std::string device_type;
     int64_t device_index = 0;
+    int64_t intra_op_threads = 0;
 
     // std::string execution_provider;
     int64_t logging_level = static_cast<int64_t>(OrtLoggingLevel::ORT_LOGGING_LEVEL_WARNING);

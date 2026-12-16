@@ -50,7 +50,7 @@ ModelPortInfo::ConstPtrMap PoseModelBase::get_output_port_infos() const
     return {};
 }
 
-std::shared_ptr<RedoxiModelInference> PoseModelBase::open_backend(const InitConfig_t &config)
+std::shared_ptr<RedoxiModelInference> PoseModelBase::open_backend(const InitConfig_t &config, int cpu_threads)
 {
     // Get model parameters
     std::string model_path, device_type;
@@ -97,6 +97,9 @@ std::shared_ptr<RedoxiModelInference> PoseModelBase::open_backend(const InitConf
     inner_params->set_string(common_config_keys::ModelPath, model_path);
     inner_params->set_string(common_config_keys::DeviceType, device_type);
     inner_params->set_int(common_config_keys::DeviceIndex, device_index);
+    if (cpu_threads > 0 && inner_params->set_int("intra_op_threads", cpu_threads) != 0) {
+        RDX_RAISE_ERROR("Backend rejected intra_op_threads");
+    }
     if (use_rdk) {
         const auto options = config.rdk.value_or(RdkModelOptions{});
         if (inner_params->set_string(rdk_config::ModelName, options.model_name) != 0) {
@@ -124,10 +127,6 @@ int PoseModelBase::open(KeyValueStore::Ptr params)
         RDX_RAISE_ERROR("Invalid parameters, expected PoseModelConfig");
     }
     _params->validate();
-    if (uses_external_decoder() == _params->decoder_path().empty()) {
-        throw std::invalid_argument(uses_external_decoder() ? "decoder_path is required for split pose"
-                                                            : "decoder_path requires a split pose model");
-    }
     validate_model_config(*_params);
 
     const bool use_rdk = _params->device_type() == common_device_types::RDK;

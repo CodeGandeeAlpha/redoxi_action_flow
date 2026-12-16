@@ -10,6 +10,7 @@ from redoxi_common_py.common_types import *
 from redoxi_common_py.configs.process_resources import ProcessResourceConfig
 
 ModelDevice = Literal["cpu", "cuda", "mps", "rknpu", "rdk"]
+RtmoMode = Literal["full_cpu", "bpu_mixed", "bpu_lookup"]
 RdkTensorFormat = Literal["nchw", "nhwc"]
 _MAX_INT32 = 2_147_483_647
 
@@ -19,6 +20,7 @@ __all__ = [
     "BaseRosNodeConfig",
     "ModelConfig",
     "ModelDevice",
+    "RtmoMode",
     "RdkModelOptions",
     "RdkTensorFormat",
 ] + commonTypes.__all__
@@ -110,15 +112,24 @@ class ModelConfig(commonTypes.JsonConvertible):
         non-negative 32-bit integer, and RKNN accepts -2 through 2.
     rdk : RdkModelOptions or None
         Options for the RDK device. Omitting them selects backend defaults.
-    decoder_path : str or None
-        Companion CPU ONNX graph, required only for split RTMO models.
+    rtmo_mode : {'full_cpu', 'bpu_mixed', 'bpu_lookup'} or None
+        RTMO execution mode. Selects the primary device and the companion
+        artifacts next to the HBM. Omit for other model families.
     """
 
     model_path: str = field(validator=av.instance_of(str))
+    rtmo_mode: RtmoMode | None = field(
+        default=None, validator=av.optional(av.in_(("full_cpu", "bpu_mixed", "bpu_lookup")))
+    )
     device_type: ModelDevice = field(validator=av.in_(("cpu", "cuda", "mps", "rknpu", "rdk")))
-    device_index: int = field()
+    device_index: int = field(default=0)
     rdk: RdkModelOptions | None = field(default=None, validator=av.optional(av.instance_of(RdkModelOptions)))
-    decoder_path: str | None = field(default=None, validator=av.optional(av.instance_of(str)))
+
+    @device_type.default
+    def _rtmo_device(self) -> ModelDevice:
+        if self.rtmo_mode is None:
+            raise ValueError("device_type is required without rtmo_mode")
+        return "cpu" if self.rtmo_mode == "full_cpu" else "rdk"
 
     @device_index.validator
     def _validate_device_index(self, _attribute: Attribute[int], value: int) -> None:
@@ -128,6 +139,8 @@ class ModelConfig(commonTypes.JsonConvertible):
             raise ValueError(f"device_index must be in [-2, {_MAX_INT32}]")
 
     def __attrs_post_init__(self) -> None:
+        if self.rtmo_mode is not None and self.device_type != self._rtmo_device():
+            raise ValueError(f"device_type must be {self._rtmo_device()!r} for rtmo_mode={self.rtmo_mode!r}")
         if self.rdk is not None and self.device_type != "rdk":
             raise ValueError("rdk options require device_type='rdk'")
         if self.device_type in ("rdk", "cpu", "mps") and self.device_index != 0:

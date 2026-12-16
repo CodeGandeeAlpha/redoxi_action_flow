@@ -32,6 +32,7 @@ from redoxi_common_py.configs.base_node import (
     ModelDevice,
     RdkModelOptions,
     RdkTensorFormat,
+    RtmoMode,
 )
 
 # this is detection driver
@@ -175,6 +176,7 @@ _REEXPORTS = (
     OutputPortConfig,
     RdkModelOptions,
     RdkTensorFormat,
+    RtmoMode,
     RedoxiTimeUnit,
     RetryPolicy,
 )

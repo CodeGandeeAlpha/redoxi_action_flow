@@ -77,13 +77,15 @@ class OnnxModelInference : public RedoxiModelInference
      * @param provider_type The type of execution provider (e.g., CUDA, CPU, TensorRT),
      * available options are defined in onnx_ep_names namespace
      * @param env The ONNX runtime environment.
+     * @param intra_op_threads Threads per operator, or zero for the runtime default.
      * @return A shared pointer to the created Ort::Session.
      */
     static std::shared_ptr<Ort::Session> create_onnx_session(
         const std::string &model_path,
         const std::string &provider_type,
         int device_index,
-        Ort::Env &env);
+        Ort::Env &env,
+        int intra_op_threads);
 
     /**
      * @brief Get information about the input ports of the ONNX model.

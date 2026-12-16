@@ -4,6 +4,7 @@
 #include <redoxi_inference_onnx/OnnxPortInfo.hpp>
 #include <redoxi_common_cpp/ros_utils/common.hpp>
 #include <filesystem>
+#include <limits>
 
 namespace redoxi_works::inference::onnx
 {
@@ -245,9 +246,14 @@ int OnnxModelInference::open(KeyValueStore::Ptr params)
 
     auto device_index = config->device_index;
 
+    if (config->intra_op_threads < 0 || config->intra_op_threads > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("Invalid ONNX intra_op_threads");
+    }
+
     // create the environment and session
     m_env = std::make_shared<Ort::Env>((OrtLoggingLevel)logging_level, config->log_id.c_str());
-    m_session = create_onnx_session(model_path, provider_type, device_index, *m_env);
+    m_session = create_onnx_session(model_path, provider_type, device_index, *m_env,
+                                    static_cast<int>(config->intra_op_threads));
 
     if (!m_session) {
         close();
@@ -293,16 +299,17 @@ std::shared_ptr<Ort::Session> OnnxModelInference::create_onnx_session(
     const std::string &model_path,
     const std::string &provider_type,
     int device_index,
-    Ort::Env &env)
+    Ort::Env &env,
+    int intra_op_threads)
 {
     //! Create an ONNX session and load the model based on the provider type
     Ort::SessionOptions session_options;
     session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+    if (intra_op_threads > 0) session_options.SetIntraOpNumThreads(intra_op_threads);
 
     // FIXME:disable memory pattern to avoid memory leak
     // session_options.DisableMemPattern();
     // session_options.DisableCpuMemArena();
-    // session_options.SetIntraOpNumThreads(1);
     // session_options.SetInterOpNumThreads(1);
 
     RDX_INFO_DEV(nullptr, __func__, false, "Configuring execution providier {}", provider_type);
